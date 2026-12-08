@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { testCtx, startServer } from './helpers.mjs';
-import { createProposal, decide, expireStale, getProposal, listProposals, saveProposal, isOverdue, dueLabel } from '../src/proposals.mjs';
+import { createProposal, decide, expireStale, getProposal, listProposals, saveProposal, isOverdue, dueLabel, reclassify, isApplicable } from '../src/proposals.mjs';
 import { apply, queuedDuplicate } from '../src/apply.mjs';
 import * as api from '../src/notify/decision-api.mjs';
 import { resendUnsent } from '../src/notify/index.mjs';
@@ -45,6 +45,22 @@ test('a c card made before this change (expiresAt set) also waits', () => {
   saveProposal(ctx.vault, { ...c, expiresAt: new Date(T0.getTime() + 7 * DAY).toISOString() });
   expireStale(ctx.vault, new Date(T0.getTime() + 30 * DAY));
   assert.equal(getProposal(ctx.vault, c.id).status, 'pending');
+});
+
+test('a late «change class» on a c card is the owner\'s answer: approved normally, not marked auto-applied', async () => {
+  const ctx = testCtx();
+  const c = createProposal(ctx.vault, teachP('C', { url: 'https://e.test/c' }), T0).proposal;
+  const late = new Date(T0.getTime() + 30 * DAY);
+  const rc = reclassify(ctx.vault, c.id, 'b', { now: late });
+  assert.equal(rc.expiresAt, new Date(late.getTime() + 7 * DAY).toISOString());
+  const r = decide(ctx.vault, c.id, 'approved', { by: 'decision-api', now: late });
+  assert.equal(r.reason, undefined); assert.equal(r.proposal.autoApplied, undefined);
+  assert.equal(isApplicable(r.proposal), true);
+  // a c card left alone after its owner moved it to b: b's 7 days count from that move
+  const c2 = createProposal(ctx.vault, teachP('C2'), T0).proposal;
+  reclassify(ctx.vault, c2.id, 'b', { now: late });
+  assert.deepEqual(expireStale(ctx.vault, new Date(late.getTime() + 6 * DAY)), []);
+  assert.equal(expireStale(ctx.vault, new Date(late.getTime() + 8 * DAY))[0].id, c2.id);
 });
 
 // ---------------------------------------------------------------- 2. enqueue dedupe

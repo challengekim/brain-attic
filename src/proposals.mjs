@@ -40,7 +40,8 @@ export const holdsForAnswer = (p) => HOLD_OPS.includes(p?.payload?.op);
  */
 export const ITEM_OPS = [...AUTO_OPS, 'try_in_project'];
 export const isItemProposal = (p) => ITEM_OPS.includes(p?.payload?.op);
-const deadline = (p) => (holdsForAnswer(p) ? Infinity : new Date(p.createdAt).getTime() + TTL_DAYS * 86400000);
+// ttlFrom: a c card the owner moved to b/d counts its TTL from that moment (their answer, not 7 days of silence).
+const deadline = (p) => (holdsForAnswer(p) ? Infinity : new Date(p.ttlFrom || p.createdAt).getTime() + TTL_DAYS * 86400000);
 /** Past its TTL (never true for a proposal that waits for an answer). */
 export const isOverdue = (p, now = new Date()) => deadline(p) <= now.getTime();
 /** expiresAt for a proposal with this op: null when it waits for an answer. */
@@ -173,8 +174,10 @@ export function reclassify(vault, id, cls, { by = 'cli', now = new Date() } = {}
     p.kind = 'drop'; p.payload = { op: 'archive_note', title: cur.title, file: cur.file, kind: 'vault' };
   }
   p.summary = [`(분류를 ${was} -> ${cls} 로 바꿈) ${cur.title}`, ...p.summary.slice(1)];
-  // c waits for an answer, b/d keep the TTL counted from the card's creation.
-  p.expiresAt = expiresAtFor(p, new Date(p.createdAt));
+  // c waits for an answer. A card that waited (c) and now becomes b/d starts its TTL now: the owner just answered, so
+  // an approval right after is a normal one (not «auto-applied after 7 days of silence»).
+  if (holdsForAnswer({ payload: cur }) && !holdsForAnswer(p)) p.ttlFrom = now.toISOString();
+  p.expiresAt = expiresAtFor(p, new Date(p.ttlFrom || p.createdAt));
   return saveProposal(vault, p);
 }
 
