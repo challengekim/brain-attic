@@ -5,7 +5,7 @@
 // time (stored in the proposal's local record). Labels are never
 // consulted: GitHub does not tell us who applied a label.
 import { run, which } from '../util.mjs';
-import { decide, getProposal, listProposals, saveProposal } from '../proposals.mjs';
+import { decide, dueLabel, getProposal, listProposals, saveProposal } from '../proposals.mjs';
 import { freshPending, recordSent } from './record.mjs';
 
 const KEY = 'github-issues';
@@ -44,7 +44,7 @@ export async function publish(ctx, cfg, proposals) {
     // The caller's copy may be stale (answered, withdrawn or reclassified since it was read): send what is on disk now.
     const p = freshPending(ctx.vault, given);
     if (!p || isPublished(p)) continue;
-    const body = [p.summary.join('\n'), '', `id: \`${p.id}\` · kind: ${p.kind} · 만료: ${p.expiresAt.slice(0, 10)}`,
+    const body = [p.summary.join('\n'), '', `id: \`${p.id}\` · kind: ${p.kind} · 만료: ${dueLabel(p)}`,
       '', '승인하려면 코멘트로 `approve`, 거절하려면 `reject` 라고 남기세요.'].join('\n');
     const r = await gh(ctx, ['issue', 'create', '--repo', cfg.repo, '--title', `[attic] ${p.summary[0].slice(0, 120)}`, '--body', body, '--label', 'attic-proposal']);
     if (r.code !== 0) throw new Error(`gh issue create 실패: ${r.stderr.trim().slice(0, 200)}`);

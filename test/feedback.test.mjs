@@ -201,8 +201,9 @@ test('[review P2] b/d off: an overdue unanswered b card is withdrawn, not auto-a
   await review(ctx, { now: LATER });
   assert.equal(getProposal(ctx.vault, b.id).status, 'withdrawn');
   assert.ok(!fs.existsSync(atticPath(ctx.vault, 'approved', `${b.id}.prompt.md`)));
-  // classification cards that are still on (c -> queue_teach) keep the 7-day rule
-  assert.equal(getProposal(ctx.vault, kept.id).autoApplied, true);
+  // c (queue_teach) stays on and waits for an answer: no auto-apply (2026-12-08)
+  assert.equal(getProposal(ctx.vault, kept.id).status, 'pending');
+  assert.equal(getProposal(ctx.vault, kept.id).autoApplied, undefined);
 });
 
 test('[review P2] the sheet lists d items even with d cards off', () => {

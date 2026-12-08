@@ -6,7 +6,7 @@ import { saveConfig } from './config.mjs';
 import { requireVault } from './config.mjs';
 import { atticPath, ensureSkeleton, writeAttic, writeAtticJson } from './vault.mjs';
 import { isApplicable, listProposals, saveProposal } from './proposals.mjs';
-import { readJson } from './util.mjs';
+import { normalizeUrl, readJson } from './util.mjs';
 import { sourceName, sourceUrl } from './collect.mjs';
 import { applyTry } from './todo.mjs';
 import { addRule } from './feedback.mjs';
@@ -16,6 +16,23 @@ export const WHITELIST = ['add_source', 'remove_source', 'set_triage_budget', 'q
 
 function validSource(s) {
   return s && typeof s === 'object' && ((typeof s.url === 'string' && /^https?:\/\//.test(s.url)) || (typeof s.repo === 'string' && /^[\w.-]+\/[\w.-]+$/.test(s.repo)));
+}
+
+const httpUrl = (u) => (typeof u === 'string' && /^https?:\/\//i.test(u.trim()) ? normalizeUrl(u) : '');
+const normTitle = (t) => (typeof t === 'string' ? t.normalize('NFC').replace(/\s+/g, ' ').trim() : '');
+
+/**
+ * The queue entry that already holds this article, or null. Two proposals (two weeks, two wordings) can be about the
+ * same article: same normalized url, same vault file, or — only when this one has no url — the same title (NFC,
+ * whitespace collapsed). Same proposal id also counts (a re-run of apply).
+ */
+export function queuedDuplicate(queue, item) {
+  const url = httpUrl(item.url), file = typeof item.file === 'string' && item.file ? item.file : '', title = normTitle(item.title);
+  return queue.find((x) => x && typeof x === 'object' && (
+    (item.proposalId && x.proposalId === item.proposalId)
+    || (url && httpUrl(x.url) === url)
+    || (file && x.file === file)
+    || (!url && title && normTitle(x.title) === title))) || null;
 }
 
 export function promptFor(p) {
@@ -80,10 +97,13 @@ export async function apply(ctx, { now = new Date(), onlyAuto = false } = {}) {
         // kind decides later how --next may read this item; an unknown/missing kind is inferred (http(s) url -> url, else topic).
         const kind = ['url', 'vault', 'topic'].includes(p.payload.kind) ? p.payload.kind : (/^https?:\/\//i.test(p.payload.url || '') ? 'url' : 'topic');
         const file = kind === 'vault' && typeof p.payload.file === 'string' ? p.payload.file : undefined;
-        if (!q.some((x) => x.proposalId === p.id)) q.push({ proposalId: p.id, title: p.payload.title, url: p.payload.url || '', kind, ...(file ? { file } : {}), project: p.payload.project || null, minutes: p.payload.minutes || null, queuedAt: now.toISOString() });
-        writeAtticJson(vault, 'teach/queue.json', q);
+        const item = { proposalId: p.id, title: p.payload.title, url: p.payload.url || '', kind, ...(file ? { file } : {}), project: p.payload.project || null, minutes: p.payload.minutes || null, queuedAt: now.toISOString() };
+        // Already queued (this proposal, or another one about the same article): the proposal still ends applied.
+        const dup = queuedDuplicate(Array.isArray(q) ? q : [], item);
+        if (!dup) { const list = Array.isArray(q) ? q : []; list.push(item); writeAtticJson(vault, 'teach/queue.json', list); }
+        else if (dup.proposalId !== p.id) p.queuedAs = dup.proposalId;
         p.status = 'applied'; p.appliedAt = now.toISOString(); saveProposal(vault, p);
-        result.applied.push({ id: p.id, op, ...(p.autoApplied ? { auto: true } : {}) });
+        result.applied.push({ id: p.id, op, ...(p.autoApplied ? { auto: true } : {}), ...(dup && dup.proposalId !== p.id ? { duplicateOf: dup.proposalId } : {}) });
       } else if (op === 'add_triage_rule') {
         // A classification rule the owner approved: written under _attic/rules, read by the next triage.
         addRule(vault, { text: p.payload.text, basedOn: p.payload.basedOn || [], proposalId: p.id }, now);
