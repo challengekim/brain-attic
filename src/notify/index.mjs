@@ -1,7 +1,7 @@
 import { adapters } from './simple.mjs';
 import * as decisionApi from './decision-api.mjs';
 import * as githubIssues from './github-issues.mjs';
-import { listProposals, saveProposal } from '../proposals.mjs';
+import { isOverdue, listProposals, saveProposal } from '../proposals.mjs';
 
 export const twoWay = { 'decision-api': decisionApi, 'github-issues': githubIssues };
 
@@ -43,14 +43,14 @@ export async function syncAll(ctx) {
  */
 export async function resendUnsent(ctx, now = new Date()) {
   const offered = listProposals(ctx.vault, { status: 'pending' })
-    .filter((p) => p.offeredAt && !(Date.parse(p.expiresAt) <= now.getTime()));
+    .filter((p) => p.offeredAt && !isOverdue(p, now));
   const out = [];
   for (const cfg of ctx.config.notifiers || []) {
     const a = twoWay[cfg.type];
     if (!a) continue;
-    const unsent = offered.filter((p) => !a.isPublished(p));
+    const unsent = offered.filter((p) => !a.isPublished(p, now));
     if (!unsent.length) continue;
-    try { out.push({ type: cfg.type, ...(await a.publish(ctx, cfg, unsent)) }); }
+    try { out.push({ type: cfg.type, ...(await a.publish(ctx, cfg, unsent, { now })) }); }
     catch (e) { out.push({ type: cfg.type, ok: false, error: e.message }); ctx.log.warn(`재발송 실패 (${cfg.type}): ${e.message}`); }
   }
   return out;

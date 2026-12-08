@@ -48,9 +48,16 @@ Read `templates/rules/plain-language.md` in the brain-attic repo (installed at
    so the note and its `pack.json` have the same format as `attic teach` makes (and `--review` / `--due` work on it):
    `{"pack": {title, explanation, diagram_mermaid, terms, quiz: [{question, choices[4], answer 0-3, why}], teach_back: [{prompt, rubric[]}]},
    "source": "<file/URL/topic>", "sourceKind": "topic|url|file|vault|conversation",
-   "session": {"quizCorrect": N, "answers": [{"prompt", "answer": "<the learner's words>", "grade": {"scores": {"accuracy","completeness","own_words","example"} (0-4), "missing": [], "wrong": [], "feedback"}}]}}`
+   "session": {"quizCorrect": N, "explanation": "<the full explanation you gave in this session>", "diagram_mermaid": "<the diagram you drew>",
+   "answers": [{"prompt", "answer": "<the learner's words>", "grade": {"scores": {"accuracy","completeness","own_words","example"} (0-4), "missing": [], "wrong": [], "feedback"}}]}}`
    then run `attic teach --save-session <that json file>`. The CLI recomputes the scores, appends a dated session
-   to an existing note, and sets the review date. If the CLI is not installed, say so and give the user the JSON;
+   to an existing note, and sets the review date.
+   **`session.explanation` is required whenever you explained anything:** put in the whole plain-language explanation
+   exactly as you gave it in the conversation (markdown), plus every re-explanation, follow-up explanation and the
+   «why» you wrote for wrong answers, in the order you gave them. Do not summarize or shorten it. `pack.explanation`
+   may be the short ~600-word version; the session text is the long one. The CLI stores it in the vault note
+   (`_attic/teach/<slug>.md`, under «이 세션에서 풀어 쓴 설명»), so it is searchable in Obsidian and backed up with
+   the vault. Put the diagram in `session.diagram_mermaid` (mermaid source only, no code fence) if you drew one. If the CLI is not installed, say so and give the user the JSON;
    do not hand-write `_attic/teach/*.md`.
 7. **Close.** One line: score, the weakest point, next review date.
    Suggest `attic teach --review <slug>` or "다시 설명해 볼래요?" for the review day.
@@ -78,6 +85,7 @@ than by reading it through and then being tested.
    Only after that, show a short plain-language explanation (and the diagram) if the learner wants it.
 6. **Score and review dates.** quiz 30% + teach-back 70%, review in 1, 3, 7, 21 days — the same as the default mode.
 7. **Save** with `attic teach --save-session` as in step 6 of the procedure and set `"mode": "quiz-first"` inside `session`.
+   Put your evidence notes and the explanation you showed at the end in `session.explanation` (full text, as in step 6).
    The pack format wants 4 choices per quiz item: for an open question, write four short model answers (one correct)
    so the note can be reviewed later; `quizCorrect` counts the answers that were right or mostly right.
    The CLI equivalent is `attic teach --quiz-first <source>`.

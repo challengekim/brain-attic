@@ -7,7 +7,7 @@ import { isoWeek, readJson } from './util.mjs';
 import { triage, renderRatioTable, TRIAGE_SCHEMA, triageInputKey, tryRank, userJudged } from './triage.mjs';
 import { audit, isSkippedDir } from './audit.mjs';
 import { recentEvents } from './radar.mjs';
-import { createProposal, desiredOp, expireStale, getProposal, isItemProposal, itemKey, listProposals, OP_CLASS, proposalId, saveProposal, withdraw } from './proposals.mjs';
+import { createProposal, desiredOp, expireStale, getProposal, holdsForAnswer, isItemProposal, itemKey, listProposals, OP_CLASS, proposalId, saveProposal, withdraw } from './proposals.mjs';
 import { apply } from './apply.mjs';
 import { syncAll } from './notify/index.mjs';
 import { dispatch } from './notify/index.mjs';
@@ -251,7 +251,8 @@ export function renderSheet({ vault, week, tri, aud, events, descriptors, dryRun
   for (const d of descriptors) {
     const id = proposalId(vault, d);
     const cls = { queue_teach: 'c', note_auto: 'b', archive_note: 'd' }[d.payload?.op]; // try_in_project is not auto-applied
-    L.push(`- \`${id}\` (${d.kind}) ${d.summary[0]}`, `  - 승인: \`attic approve ${id}\` · 거절: \`attic reject ${id}\`${cls ? ` · 분류 바꾸기: \`attic reclassify ${id} <a|b|c|d>\` · 답이 없으면 7일 뒤 추천(${cls}) 그대로 자동 적용` : ' · 답이 없으면 7일 뒤 만료'}`);
+    const silence = holdsForAnswer(d) ? '답할 때까지 기다림(자동 적용·만료 없음)' : cls ? `답이 없으면 7일 뒤 추천(${cls}) 그대로 자동 적용` : '답이 없으면 7일 뒤 만료';
+    L.push(`- \`${id}\` (${d.kind}) ${d.summary[0]}`, `  - 승인: \`attic approve ${id}\` · 거절: \`attic reject ${id}\`${cls ? ` · 분류 바꾸기: \`attic reclassify ${id} <a|b|c|d>\`` : ''} · ${silence}`);
   }
   if (autoApplied.length) {
     L.push('', '## 5. 7일 무응답으로 추천 분류가 자동 적용된 제안 (auto-applied)', '');
@@ -325,7 +326,12 @@ export async function review(ctx, { dryRun = false, week, now = new Date(), fres
   // Items that already have a live card of the op they need this week: not proposed again, and not counted twice.
   const represented = new Map();
   for (const p of listProposals(vault)) {
-    if (!isItemProposal(p) || ['withdrawn', 'expired'].includes(p.status) || !p.createdAt || isoWeek(new Date(p.createdAt)) !== week) continue;
+    if (!isItemProposal(p) || ['withdrawn', 'expired'].includes(p.status) || !p.createdAt) continue;
+    // A c card from an earlier week still waits for the owner's answer (no TTL): that item has its card already.
+    if (isoWeek(new Date(p.createdAt)) !== week) {
+      if (p.status === 'pending' && holdsForAnswer(p)) represented.set(`${p.payload.op}\u0000${itemKey(p.payload)}`, 'done');
+      continue;
+    }
     const k = `${p.payload.op}\u0000${itemKey(p.payload)}`;
     if (represented.get(k) !== 'done') represented.set(k, p.status === 'pending' ? 'pending' : 'done');
   }
@@ -336,7 +342,7 @@ export async function review(ctx, { dryRun = false, week, now = new Date(), fres
   const ledger = buildLedger(vault, { now });
   const metrics = weeklyMetrics(ledger.entries, vault);
   if (ruleCardsOn(ctx.config)) descriptors.push(...await ruleDescriptors(ctx, ledger.entries));
-  // Classification suggestions nobody answered for 7 days are applied as recommended (not on --dry-run).
+  // b/d classification suggestions nobody answered for 7 days are applied as recommended (not on --dry-run); c waits.
   const auto = canAuto ? await apply(ctx, { now, onlyAuto: true }) : { applied: [], prompts: [], errors: [] };
   // What apply() really did for auto-approved proposals (including ones `attic pending` / `attic sync` approved earlier); failures are listed apart.
   const autoOk = [...auto.applied, ...auto.prompts].map((x) => x.id);

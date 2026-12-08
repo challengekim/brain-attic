@@ -243,6 +243,18 @@ function notePaths(vault, slug) {
   return { md: path.join(dir, `${slug}.md`), pack: path.join(dir, `${slug}.pack.json`), mdRel: `teach/${slug}.md`, packRel: `teach/${slug}.pack.json` };
 }
 
+/** Push markdown headings down so they nest under `## 설명` (top >= ##) or a session (top >= #####); code fences are left alone. */
+export function nestHeadings(text, top) {
+  let fence = null;
+  return String(text).trim().split('\n').map((line) => {
+    const f = /^\s*(`{3,}|~{3,})/.exec(line);
+    if (f) { if (!fence) fence = f[1][0]; else if (f[1][0] === fence) fence = null; return line; }
+    if (fence) return line;
+    const h = /^(#{1,6}) /.exec(line);
+    return h ? '#'.repeat(Math.min(6, h[1].length + top - 1)) + line.slice(h[1].length) : line;
+  }).join('\n');
+}
+
 export function renderNote(meta, pack, sessions) {
   const quiz = pack.quiz.map((q, i) =>
     `${i + 1}. ${q.question}\n${q.choices.map((c, j) => `   ${'abcd'[j]}) ${c}`).join('\n')}\n   <details><summary>정답</summary>${'abcd'[q.answer]}) ${q.why || ''}</details>`).join('\n');
@@ -252,7 +264,7 @@ export function renderNote(meta, pack, sessions) {
     '',
     '## 설명',
     // The model may use its own ## headings; nest them under 설명 so the note outline stays clean.
-    pack.explanation.trim().replace(/^(#{1,5}) /gm, '#$1 '),
+    nestHeadings(pack.explanation, 3),
     pack.diagram_mermaid ? `\n## 구조\n\n\`\`\`mermaid\n${pack.diagram_mermaid.trim()}\n\`\`\`` : '',
     terms ? `\n## 용어\n\n${terms}` : '',
     '',
@@ -269,6 +281,10 @@ export function renderNote(meta, pack, sessions) {
 
 function renderSession(s) {
   const parts = [`### ${s.date} · ${s.score}점 (퀴즈 ${s.quizCorrect}/${s.quizTotal})`];
+  // The full explanation given in that session (the conversation skill's own words, re-explanations included).
+  if (s.explanation) parts.push('', '#### 이 세션에서 풀어 쓴 설명', '', nestHeadings(s.explanation, 5), '');
+  if (s.diagram_mermaid) parts.push('```mermaid', s.diagram_mermaid.trim(), '```', '');
+  if (s.explanation || s.diagram_mermaid) parts.push('#### 내가 설명한 것', '');
   for (const a of s.answers) {
     parts.push(`**Q. ${a.prompt}**`, '', a.answer.split('\n').map((l) => `> ${l}`).join('\n'), '');
     parts.push(`- 채점: 정확 ${a.grade.scores.accuracy} · 완결 ${a.grade.scores.completeness} · 내 말 ${a.grade.scores.own_words} · 예시 ${a.grade.scores.example} (${a.percent}점)`);
@@ -375,7 +391,8 @@ const SESSION_SOURCE_KINDS = ['topic', 'url', 'file', 'vault', 'conversation'];
 /**
  * `attic teach --save-session <json>`: the attic-teach skill ran the loop in conversation; this stores its result
  * in the same files (pack.json + md) the CLI writes, so --review / --due work on it.
- * JSON: { pack, source?, sourceKind?, session?: { quizCorrect, answers: [{prompt, answer, grade}] } }.
+ * JSON: { pack, source?, sourceKind?, session?: { quizCorrect, answers: [{prompt, answer, grade}], explanation?, diagram_mermaid?, mode? } }.
+ * session.explanation = the full plain-language explanation given in the conversation (re-explanations included).
  * Scores are recomputed here from the grades; the skill's own arithmetic is not trusted.
  */
 export function saveSession(ctx, vault, file) {
@@ -402,7 +419,17 @@ export function saveSession(ctx, vault, file) {
     const total = pack.quiz.length;
     const correct = Number(s.quizCorrect);
     if (!Number.isInteger(correct) || correct < 0 || correct > total) throw new Error(`session.quizCorrect 는 0~${total} 정수`);
-    session = { date: dateStr(), score: combinedScore(correct, total, answers.map((a) => a.percent)), quizCorrect: correct, quizTotal: total, answers, ...(s.mode === 'quiz-first' ? { mode: 'quiz-first' } : {}) };
+    // The explanation as given in the session: stored in the note so it is searchable in the vault. Same text as the
+    // pack's explanation/diagram (already under ## 설명 / ## 구조) is not stored twice.
+    const text = (k) => {
+      if (s[k] === undefined || s[k] === null) return '';
+      if (typeof s[k] !== 'string') throw new Error(`session.${k} 는 문자열이어야 합니다`);
+      return s[k].trim();
+    };
+    const explanation = text('explanation'), diagram = text('diagram_mermaid');
+    session = { date: dateStr(), score: combinedScore(correct, total, answers.map((a) => a.percent)), quizCorrect: correct, quizTotal: total, answers, ...(s.mode === 'quiz-first' ? { mode: 'quiz-first' } : {}),
+      ...(explanation && explanation !== pack.explanation.trim() ? { explanation } : {}),
+      ...(diagram && diagram !== String(pack.diagram_mermaid || '').trim() ? { diagram_mermaid: diagram } : {}) };
   }
   const slug = slugify(pack.title);
   const prior = sessionsFromPackFile(notePaths(vault, slug).pack);
