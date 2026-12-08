@@ -194,7 +194,7 @@ const sysP = { kind: 'improve', summary: ['개선 후보'], payload: { op: 'impr
 const T0 = new Date('2026-10-01T00:00:00Z');
 const DAY8 = new Date('2026-10-09T00:00:00Z');
 
-test('7 days of silence: a classification proposal is auto-approved (autoApplied), a system proposal expires', () => {
+test('7 days of silence: b/d classification proposals are auto-approved (autoApplied), c waits, a system proposal expires', () => {
   const ctx = testCtx();
   const c = createProposal(ctx.vault, teachP(), T0).proposal;
   const b = createProposal(ctx.vault, { kind: 'auto', summary: ['b'], payload: { op: 'note_auto', title: 'T', kind: 'topic' } }, T0).proposal;
@@ -204,7 +204,10 @@ test('7 days of silence: a classification proposal is auto-approved (autoApplied
   const src = createProposal(ctx.vault, { kind: 'x', summary: ['src'], payload: { op: 'add_source', source: { type: 'rss', url: 'https://x.test/f' } } }, T0).proposal;
   assert.equal(expireStale(ctx.vault, new Date('2026-10-07T23:00:00Z')).length, 0); // day 6: nothing yet
   expireStale(ctx.vault, DAY8);
-  for (const p of [c, b, d]) {
+  // c (설명하기) waits for the owner's answer: no auto-apply, no expiry (2026-12-08)
+  const gc = getProposal(ctx.vault, c.id);
+  assert.equal(gc.status, 'pending'); assert.equal(gc.autoApplied, undefined);
+  for (const p of [b, d]) {
     const g = getProposal(ctx.vault, p.id);
     assert.equal(g.status, 'approved');
     assert.equal(g.autoApplied, true);
@@ -216,14 +219,33 @@ test('7 days of silence: a classification proposal is auto-approved (autoApplied
 
 test('attic apply performs the auto-approved proposal and records auto: true', async () => {
   const ctx = testCtx();
-  const c = createProposal(ctx.vault, teachP(), T0).proposal;
+  const b = createProposal(ctx.vault, { kind: 'auto', summary: ['b'], payload: { op: 'note_auto', title: 'T', kind: 'topic' } }, T0).proposal;
   expireStale(ctx.vault, DAY8);
   const r = await apply(ctx, { now: DAY8 });
-  assert.deepEqual(r.applied.map((x) => [x.id, x.auto]), [[c.id, true]]);
-  const g = getProposal(ctx.vault, c.id);
-  assert.equal(g.status, 'applied');
-  assert.equal(g.autoApplied, true);
+  assert.deepEqual(r.prompts.map((x) => [x.id, x.auto]), [[b.id, true]]);
+  assert.equal(getProposal(ctx.vault, b.id).autoApplied, true);
+});
+
+test('c (설명하기) is never queued by silence: still pending weeks later, a late approve queues it as a normal answer', async () => {
+  const ctx = testCtx();
+  const c = createProposal(ctx.vault, teachP(), T0).proposal;
+  const DAY30 = new Date('2026-10-31T00:00:00Z');
+  assert.deepEqual(expireStale(ctx.vault, DAY30), []);
+  assert.equal((await apply(ctx, { now: DAY30 })).applied.length, 0);
+  assert.equal(getProposal(ctx.vault, c.id).status, 'pending');
+  assert.ok(!fs.existsSync(atticPath(ctx.vault, 'teach', 'queue.json')));
+  const r = decide(ctx.vault, c.id, 'approved', { by: 'tester', now: DAY30 });
+  assert.equal(r.ok, true); assert.equal(r.reason, undefined);
+  assert.equal(r.proposal.autoApplied, undefined); assert.equal(r.proposal.decidedAt, DAY30.toISOString());
+  const a = await apply(ctx, { now: DAY30 });
+  assert.deepEqual(a.applied.map((x) => [x.id, x.auto]), [[c.id, undefined]]);
   assert.equal(JSON.parse(fs.readFileSync(atticPath(ctx.vault, 'teach', 'queue.json'), 'utf8'))[0].proposalId, c.id);
+  // the owner may still change its class late; b then keeps the TTL counted from creation
+  const c2 = createProposal(ctx.vault, teachP('late'), T0).proposal;
+  const rc = reclassify(ctx.vault, c2.id, 'b', { now: DAY30 });
+  assert.equal(rc.expiresAt, new Date(T0.getTime() + 7 * 86400000).toISOString());
+  const back = reclassify(ctx.vault, createProposal(ctx.vault, { kind: 'auto', summary: ['bb'], payload: { op: 'note_auto', title: 'B2', kind: 'topic' } }, DAY30).proposal.id, 'c', { now: DAY30 });
+  assert.equal(back.expiresAt, null);
 });
 
 test('user instruction beats the auto rule: reject stays rejected, reclassify changes the class, "apply now" is immediate', async () => {
@@ -255,19 +277,23 @@ test('user instruction beats the auto rule: reject stays rejected, reclassify ch
 });
 
 test('review() 8 days later: auto-applies silent classification proposals, expires system ones, says so in the sheet', async () => {
-  const ctx = testCtx({ env: fakeLlmEnv('ok'), config: { triage: { include: [] }, llm: { runner: 'claude', model: null, timeoutMs: 20000 }, notifiers: [] } });
+  const ctx = testCtx({ env: fakeLlmEnv('ok'), config: { triage: { include: [] }, llm: { runner: 'claude', model: null, timeoutMs: 20000 }, notifiers: [], review: { autoCards: true } } });
   ensureSkeleton(ctx.vault);
-  const c = createProposal(ctx.vault, teachP('Q'), T0).proposal;
+  const bP = (t) => ({ kind: 'auto', summary: [`b ${t}`], payload: { op: 'note_auto', title: t, kind: 'topic' } });
+  const c = createProposal(ctx.vault, bP('Q'), T0).proposal;
+  const held = createProposal(ctx.vault, teachP('held'), T0).proposal;
   const s = createProposal(ctx.vault, sysP, T0).proposal;
   const r = await review(ctx, { now: DAY8, week: '2026-W41' });
   assert.deepEqual(r.autoApplied, [c.id]);
   assert.equal(r.expired, 1);
-  assert.equal(getProposal(ctx.vault, c.id).status, 'applied');
+  assert.equal(getProposal(ctx.vault, c.id).status, 'approved'); // b: an instruction file, never run by itself
+  assert.ok(getProposal(ctx.vault, c.id).promptFile);
+  assert.equal(getProposal(ctx.vault, held.id).status, 'pending'); // c waits
   assert.equal(getProposal(ctx.vault, s.id).status, 'expired');
   assert.match(fs.readFileSync(r.sheetFile, 'utf8'), /7일 무응답으로 추천 분류가 자동 적용된 제안/);
   assert.deepEqual(r.autoErrors, []);
   // dry-run neither approves nor applies: the proposal stays pending, so reject / reclassify still work
-  const c2 = createProposal(ctx.vault, teachP('Q2'), T0).proposal;
+  const c2 = createProposal(ctx.vault, bP('Q2'), T0).proposal;
   const dry = await review(ctx, { now: DAY8, week: '2026-W41', dryRun: true });
   assert.equal(getProposal(ctx.vault, c2.id).status, 'pending');
   assert.deepEqual(dry.autoApplied, []);

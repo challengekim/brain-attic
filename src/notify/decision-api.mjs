@@ -1,13 +1,16 @@
 // Two-way adapter for an app exposing /api/agent-decisions/sync (e.g. the author's LCC app).
-//   POST  {changeId, kind, summary:[<=300 chars x 1..20], payload, reclassify?}    (Bearer token)
+//   POST  {changeId, kind, summary:[<=300 chars x 1..20], payload, reclassify?, holdUntilAnswered?}    (Bearer token)
 //         reclassify = {options:[{value,label}], current} only on classification proposals (c/b/d ops):
 //         the app shows a "change class" picker and never interprets payload itself.
+//         holdUntilAnswered: true = this card has no TTL (c 설명하기): keep showing it and accept a late answer. An app
+//         that does not know the field answers 400; we then send the card without it and, because such an app hides a
+//         card 7 days after it got it, send it again under a new id (`<id>-r<n>`) every 6 days until it is answered.
 //   GET   ?kind=<kind>  -> answers [{changeId, kind, payload, approved, reclassifyTo?, answeredAt, createdAt}]
 //         reclassifyTo (a|b|c|d) = the user picked that class on the card: handled exactly like `attic reclassify`.
 //         (accepts {data:{answers}}, {ok:true,data:{answers}} or {answers})
 //   PATCH {changeIds:[...], kind}  -> ack. ONLY ids that exist in OUR local store AND were published by THIS adapter
 //   (external['decision-api'].sentAt) are accepted/acked; every other id is ignored and left alone.
-import { decide, getProposal, isAutoApplicable, reclassify, saveProposal, summaryLines } from '../proposals.mjs';
+import { decide, getProposal, holdsForAnswer, isAutoApplicable, reclassify, saveProposal, summaryLines } from '../proposals.mjs';
 import { freshPending, recordSent } from './record.mjs';
 import { http, needSecret } from './http.mjs';
 
@@ -21,20 +24,44 @@ export function unwrapAnswers(body) {
   return Array.isArray(d?.answers) ? d.answers : [];
 }
 
-/** Already published through this adapter (the app has this card). */
-export const isPublished = (p) => Boolean(p.external?.['decision-api']?.sentAt);
+// The app hides a card DECISION_TTL_DAYS (7) after it got it; a card that waits for an answer is sent again before that.
+export const REISSUE_AFTER_MS = 6 * 86400000;
 
-export async function publish(ctx, cfg, proposals) {
+/**
+ * Already published through this adapter and still visible in the app. A card that waits for an answer but was sent
+ * without the app's «wait» mark (an older app, or sent before the mark existed) counts as unpublished once it is 6 days
+ * old, so the hourly resend shows it again under a new id.
+ */
+export const isPublished = (p, now = new Date()) => {
+  const r = p.external?.['decision-api'];
+  if (!r?.sentAt) return false;
+  if (holdsForAnswer(p) && r.hold !== true && now.getTime() - Date.parse(r.sentAt) >= REISSUE_AFTER_MS) return false;
+  return true;
+};
+
+export async function publish(ctx, cfg, proposals, { now = new Date() } = {}) {
   const headers = auth(ctx, cfg);
   let sent = 0;
   for (const given of proposals) {
     // The caller's copy may be stale (answered, withdrawn or reclassified since it was read): send what is on disk now.
     const p = freshPending(ctx.vault, given);
-    if (!p || isPublished(p)) continue; // already sent: same id is idempotent anyway
-    const changeId = changeIdOf(p);
+    if (!p || isPublished(p, now)) continue; // already sent: same id is idempotent anyway
+    // A re-issue (see isPublished): a new id, and the earlier ids stay recognised so an answer given there still counts.
+    const prev = p.external?.['decision-api']?.sentAt ? p.external['decision-api'] : null;
+    const reissue = prev ? (prev.reissue || 0) + 1 : 0;
+    const changeId = reissue ? `${changeIdOf(p)}-r${reissue}` : changeIdOf(p);
     const offer = reclassifyOffer(p);
-    await http(ctx, endpoint(cfg), { method: 'POST', headers, json: { changeId, kind: kindOf(cfg), summary: summaryLines(p), payload: { ...p.payload, proposalKind: p.kind }, ...(offer ? { reclassify: offer } : {}) } });
-    const record = { sentAt: new Date().toISOString(), changeId };
+    const body = { changeId, kind: kindOf(cfg), summary: summaryLines(p), payload: { ...p.payload, proposalKind: p.kind }, ...(offer ? { reclassify: offer } : {}) };
+    let hold = holdsForAnswer(p);
+    try { await http(ctx, endpoint(cfg), { method: 'POST', headers, json: hold ? { ...body, holdUntilAnswered: true } : body }); }
+    catch (e) {
+      // An app without the field rejects the whole body (strict schema): send the card without it.
+      if (!hold || e.message !== 'HTTP 400') throw e;
+      hold = false;
+      await http(ctx, endpoint(cfg), { method: 'POST', headers, json: body });
+    }
+    const record = { sentAt: now.toISOString(), changeId, ...(holdsForAnswer(p) ? { hold } : {}),
+      ...(prev ? { reissue, previous: [...(prev.previous || []), { changeId: prev.changeId, sentAt: prev.sentAt }].slice(-10) } : {}) };
     given.external = { ...given.external, 'decision-api': record };
     recordSent(ctx.vault, p, 'decision-api', record);
     sent++;
@@ -59,7 +86,7 @@ export function reclassifyOffer(p) {
 
 /** Remote id: the proposal id, plus the generation for revived proposals, so an old answer cannot match. */
 export function changeIdOf(p) { return (p.generation || 1) > 1 ? `${p.id}-g${p.generation}` : p.id; }
-const baseIdOf = (changeId) => changeId.replace(/-g\d+$/, '');
+const baseIdOf = (changeId) => changeId.replace(/(-g\d+)?(-r\d+)?$/, '');
 
 export async function pull(ctx, cfg) {
   const kind = kindOf(cfg);
@@ -76,9 +103,10 @@ export async function pull(ctx, cfg) {
     if (!p || !sent?.sentAt) { ignored.push(a.changeId); continue; }
     // Ours but for another generation, or answered before this generation was sent: stale.
     // Ack it so the app stops re-sending, but never apply it.
-    const current = (sent.changeId || p.id) === a.changeId;
+    // An earlier copy of a re-issued card (same content, same generation) is still this card.
+    const copy = (sent.changeId || p.id) === a.changeId ? sent : (sent.previous || []).find((x) => x?.changeId === a.changeId);
     const answeredAt = a.answeredAt ? Date.parse(a.answeredAt) : NaN;
-    if (!current || (Number.isFinite(answeredAt) && answeredAt < Date.parse(sent.sentAt))) {
+    if (!copy || (Number.isFinite(answeredAt) && answeredAt < Date.parse(copy.sentAt))) {
       ignored.push(a.changeId); ackIds.push(a.changeId); continue;
     }
     // The decision was made at answeredAt, so the deadline is judged at that moment, not at pull time: an answer given in

@@ -46,7 +46,7 @@ const HELP = {
   approve: '사용법: attic approve <id>', reject: '사용법: attic reject <id>', pending: '사용법: attic pending [--json]',
   sync: '사용법: attic sync\n  decision-api / github-issues 에서 답을 가져옵니다. 로컬에 있는 제안 id 만 ack 합니다.',
   apply: '사용법: attic apply\n  approved 제안만. add_source/remove_source/set_triage_budget/queue_teach/add_triage_rule 은 직접, archive_note(보관)는 노트를 90_Archive/ 로 옮기고(attic archive 참고), try_in_project(해 볼 것)는 지시문을 쓰고 config.todo 가 있으면 할일을 하나 만듭니다, 나머지는 _attic/approved/<id>.prompt.md 만 만듭니다.',
-  tick: '사용법: attic tick\n  알림 때 못 보낸 대기 제안을 양방향 어댑터로 다시 보내고, 양방향 어댑터에서 답을 가져오고(sync) 승인된 제안을 적용(apply)합니다. 만료는 하지 않습니다(월요일 review 몫). 예약이 매시 20분에 돌립니다.',
+  tick: '사용법: attic tick\n  알림 때 못 보낸 대기 제안을 양방향 어댑터로 다시 보내고, 양방향 어댑터에서 답을 가져오고(sync) 승인된 제안을 적용(apply)합니다. decision-api 알림에 teachQueue 를 켜 두었으면 설명하기 대기열(제목·공개 링크만)을 앱에 보냅니다. 만료는 하지 않습니다(월요일 review 몫). 예약이 매시 20분에 돌립니다.',
   todo: '사용법: attic todo [status] | attic todo resolve <id> --delivered|--retry\n  할일 명령이 시간 초과·알 수 없는 종료로 끝났거나 도중에 멈춘 «해 볼 것» 을 보여줍니다. 앱에서 attic:<id> 를 찾아보고,\n  있으면 --delivered(닫기), 없으면 --retry(다음 apply 가 다시 만든다).',
   retro: '사용법: attic retro [--month YYYY-MM] [--dry-run]\n  기본은 지난달.',
   feedback: '사용법: attic feedback [--prompt] [--json] | attic feedback tag <id> <태그> [--note <글>]\n  내가 답한 카드(승인·거절·분류 바꿈)로 원장(_attic/feedback/ledger.json)을 다시 만들고 주별 추천 일치율과 승인된 분류 규칙을 보여줍니다.\n  --prompt: 다음 분류 때 모델이 받는 지침(승인한 규칙 + 최근 답 + 내 시스템 요약)을 그대로 출력합니다(모델 호출 없음).\n  tag: 추천과 다르게 답한 이유를 남깁니다. 태그: already-in-system, already-implemented, not-applicable, digest-wrapper, sleeping-project, not-worth-time, noise, worth-more, other',
@@ -202,13 +202,13 @@ async function main(argv) {
       return r.errors.length ? 1 : 0;
     }
     case 'pending': {
-      const { listProposals, expireStale } = await import('../src/proposals.mjs');
+      const { listProposals, expireStale, dueLabel } = await import('../src/proposals.mjs');
       const vault = requireVault(ctx);
       expireStale(vault);
       const list = listProposals(vault, { status: 'pending' });
       if (args.json) printJson(list);
       else if (!list.length) console.log('대기 중인 제안이 없습니다');
-      else for (const p of list) console.log(`${p.id}  (~${p.expiresAt.slice(0, 10)})  ${p.summary[0]}`);
+      else for (const p of list) console.log(`${p.id}  (~${dueLabel(p)})  ${p.summary[0]}`);
       return 0;
     }
     case 'sync': {
@@ -234,15 +234,17 @@ async function main(argv) {
     case 'tick': {
       const { syncAll, resendUnsent } = await import('../src/notify/index.mjs');
       const { apply } = await import('../src/apply.mjs');
+      const { pushTeachQueue } = await import('../src/notify/teach-queue.mjs');
       const { tryRunLock } = await import('../src/runlock.mjs');
       // Another run (review, retro, ...) is changing proposals: skip this hour instead of racing it; the next tick catches up.
       const release = tryRunLock(requireVault(ctx));
       if (!release) { console.log(JSON.stringify({ at: new Date().toISOString(), locked: true, note: '다른 실행이 잠금을 쥐고 있어 이번 시간은 건너뜀' })); return 0; }
-      let resent, res, r;
-      try { resent = await resendUnsent(ctx); res = await syncAll(ctx); r = await apply(ctx); } finally { release(); }
+      let resent, res, r, tq;
+      try { resent = await resendUnsent(ctx); res = await syncAll(ctx); r = await apply(ctx); tq = await pushTeachQueue(ctx); } finally { release(); }
       console.log(JSON.stringify({ at: new Date().toISOString(), sync: res.map((x) => ({ type: x.type, ok: x.ok !== false, changed: x.changed?.length ?? 0, ...(x.error ? { error: x.error } : {}) })),
         applied: r.applied.map((x) => x.id), prompts: r.prompts.map((x) => x.id), skipped: r.skipped.length, errors: r.errors,
-        resent: resent.map((x) => ({ type: x.type, ok: x.ok !== false, sent: x.sent ?? 0, ...(x.error ? { error: x.error } : {}) })) }));
+        resent: resent.map((x) => ({ type: x.type, ok: x.ok !== false, sent: x.sent ?? 0, ...(x.error ? { error: x.error } : {}) })),
+        ...(tq.length ? { teachQueue: tq } : {}) }));
       return 0;
     }
     case 'todo': {

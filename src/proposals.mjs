@@ -21,11 +21,18 @@ const rel = (id) => {
 const file = (vault, id) => atticPath(vault, rel(id));
 /**
  * Classification proposals (the weekly a/b/c/d suggestions): c -> queue_teach, b -> note_auto, d -> archive_note.
- * With no answer after the TTL these are applied as recommended (marked autoApplied). Anything that changes the system
- * (add/remove source, criteria, re-review, improvements) is NOT in this set and still expires.
+ * b and d with no answer after the TTL are applied as recommended (marked autoApplied). c (queue_teach, «설명하기») is
+ * the exception: it waits for an answer (HOLD_OPS). Anything that changes the system (add/remove source, criteria,
+ * re-review, improvements) is NOT in this set and still expires.
  */
 export const AUTO_OPS = ['queue_teach', 'note_auto', 'archive_note'];
 export const isAutoApplicable = (p) => AUTO_OPS.includes(p?.payload?.op);
+/**
+ * Proposals that wait for the owner's answer with no TTL: never auto-applied, never expired (2026-12-08, the owner:
+ * silent c cards filled the teach queue with 43 items nobody chose). A late answer counts like an on-time one.
+ */
+export const HOLD_OPS = ['queue_teach'];
+export const holdsForAnswer = (p) => HOLD_OPS.includes(p?.payload?.op);
 /**
  * Proposals about one triaged item (a note or a link): the classification ones plus try_in_project ("try this in a
  * project", c with a concrete next step). try_in_project is NOT auto-applicable: it ends in an outside task, so silence
@@ -33,7 +40,13 @@ export const isAutoApplicable = (p) => AUTO_OPS.includes(p?.payload?.op);
  */
 export const ITEM_OPS = [...AUTO_OPS, 'try_in_project'];
 export const isItemProposal = (p) => ITEM_OPS.includes(p?.payload?.op);
-const deadline = (p) => new Date(p.createdAt).getTime() + TTL_DAYS * 86400000;
+const deadline = (p) => (holdsForAnswer(p) ? Infinity : new Date(p.createdAt).getTime() + TTL_DAYS * 86400000);
+/** Past its TTL (never true for a proposal that waits for an answer). */
+export const isOverdue = (p, now = new Date()) => deadline(p) <= now.getTime();
+/** expiresAt for a proposal with this op: null when it waits for an answer. */
+const expiresAtFor = (p, from) => (holdsForAnswer(p) ? null : new Date(from.getTime() + TTL_DAYS * 86400000).toISOString());
+/** Short label for lists: the TTL date, or «답할 때까지» for a proposal that waits. */
+export const dueLabel = (p) => (holdsForAnswer(p) ? '답할 때까지' : String(p.expiresAt || '').slice(0, 10));
 
 /** Same content -> same id (idempotent). An expired or withdrawn duplicate is revived as pending. */
 export function createProposal(vault, { kind, summary, payload, source = 'review' }, now = new Date()) {
@@ -49,7 +62,7 @@ export function createProposal(vault, { kind, summary, payload, source = 'review
     // generation must not approve this one (see notify/decision-api.mjs).
     generation: existing ? (existing.generation || 1) + 1 : 1,
     createdAt: now.toISOString(),
-    expiresAt: new Date(now.getTime() + TTL_DAYS * 86400000).toISOString(),
+    expiresAt: expiresAtFor({ payload }, now),
     external: {},
   };
   saveProposal(vault, p);
@@ -76,7 +89,8 @@ function autoApprove(vault, p, now, by = 'auto') {
 
 /**
  * Pending proposals past createdAt + TTL: classification proposals are auto-approved (autoApplied: true, applied by
- * `attic apply`), everything else is marked expired. Returns the ones changed (check .status).
+ * `attic apply`), everything else is marked expired. HOLD_OPS (c 설명하기) have no TTL and stay pending.
+ * Returns the ones changed (check .status).
  */
 export function expireStale(vault, now = new Date(), { auto = true } = {}) {
   const changed = [];
@@ -159,6 +173,8 @@ export function reclassify(vault, id, cls, { by = 'cli', now = new Date() } = {}
     p.kind = 'drop'; p.payload = { op: 'archive_note', title: cur.title, file: cur.file, kind: 'vault' };
   }
   p.summary = [`(분류를 ${was} -> ${cls} 로 바꿈) ${cur.title}`, ...p.summary.slice(1)];
+  // c waits for an answer, b/d keep the TTL counted from the card's creation.
+  p.expiresAt = expiresAtFor(p, new Date(p.createdAt));
   return saveProposal(vault, p);
 }
 
