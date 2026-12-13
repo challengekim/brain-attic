@@ -18,6 +18,7 @@ const HELP = {
   audit                               스킬/스크립트의 모델·도구 목록화 + 개선 후보
   review [--dry-run] [--fresh] [--json] 승인 시트 + 제안 발송
   approve <id> | reject <id> | pending
+  approved [--json] | mark-applied <id> --how applied|skipped|covered [--where <글>]   승인됐지만 실행 안 한 지시문과 그 처리 표시
   reclassify <id> <a|b|c|d>           분류 제안의 분류를 내가 정한다 (7일 무응답 자동 적용보다 우선)
   withdraw <id...> [--reason <글>]    대기 중인 제안을 철회한다 (중복·낡은 제안. 적용·자동 적용되지 않는다)
   discard <id...> [--reason <글>]     철회·만료·거절된 제안을 폐기한다 (같은 노트·링크를 다시 제안하지 않는다)
@@ -44,6 +45,8 @@ const HELP = {
   archive: '사용법: attic archive [--json] | attic archive --run [--limit N] | attic archive undo <id...> | attic archive undo --all | attic archive log\n  승인한 보관(d) 카드의 노트를 볼트 안 90_Archive/<원래 경로> 로 옮깁니다. 기본은 계획만 보여 줍니다(원 경로 → 새 경로, 없음·충돌·링크 때문에 보류, 공개 재료 허용 목록에서 빠지는지).\n  --run: 실제로 옮깁니다. 덮어쓰지 않고(하드 링크 후 원래 자리 제거) 앞뒤 해시를 비교하며, 모든 이동을 _attic/archive/ledger.json 에 남깁니다. 다른 노트에 적힌 이 노트의 볼트 전체 경로([[10_Knowledge/…/노트|별칭]], 인라인 코드로 적은 `10_Knowledge/…/노트.md`)는 새 경로로 바꾸고 원장에 남깁니다(undo 가 되돌림). 그 밖의 경로 링크(일부 경로·대소문자 다름)·마크다운 링크로 가리키는 노트, [[이름]] 링크가 있는데 같은 이름의 노트가 또 있는 노트는 옮기지 않습니다. attic apply(매시 tick)도 승인된 보관 카드를 같은 방식으로 옮깁니다.\n  undo: 원장을 보고 제자리로 되돌리고 바꾼 경로도 되돌립니다(보관본이 바뀌었거나 원래 자리에 다른 파일이 있으면 거부). 볼트 노트는 지우지 않습니다.',
   reclassify: '사용법: attic reclassify <id> <a|b|c|d>\n  대기 중인 분류 제안(c 설명하기 / b 자동 적용 / d 보관)의 분류를 바꿉니다. a 는 «인지만» 이라 제안을 닫습니다. 분류 제안은 7일 동안 답이 없으면 추천 분류 그대로 자동 적용됩니다.',
   approve: '사용법: attic approve <id>', reject: '사용법: attic reject <id>', pending: '사용법: attic pending [--json]',
+  approved: '사용법: attic approved [--json]\n  승인됐지만 아직 실행하지 않은 지시문(_attic/approved/<id>.prompt.md)을 최근 승인 순으로 보여줍니다 (id·제목·프로젝트·승인 시각·다음 할 일).\n  끝낸 것은 attic mark-applied 로 표시합니다.',
+  'mark-applied': '사용법: attic mark-applied <id> --how applied|skipped|covered [--where <어디에>]\n  승인된 지시문이 어떻게 됐는지 제안에 남깁니다. applied(실행함)·covered(이미 다른 곳에 있음)는 제안을 applied 로 닫고 --where 가 필요합니다.\n  skipped(하지 않기로 함)는 승인 기록은 두고 지시문을 다시 내놓지 않습니다. 앱(LCC 읽을거리)의 «남은 제안» 목록에서도 빠집니다.',
   sync: '사용법: attic sync\n  decision-api / github-issues 에서 답을 가져옵니다. 로컬에 있는 제안 id 만 ack 합니다.',
   apply: '사용법: attic apply\n  approved 제안만. add_source/remove_source/set_triage_budget/queue_teach/add_triage_rule 은 직접, archive_note(보관)는 노트를 90_Archive/ 로 옮기고(attic archive 참고), try_in_project(해 볼 것)는 지시문을 쓰고 config.todo 가 있으면 할일을 하나 만듭니다, 나머지는 _attic/approved/<id>.prompt.md 만 만듭니다.',
   tick: '사용법: attic tick\n  알림 때 못 보낸 대기 제안을 양방향 어댑터로 다시 보내고, 양방향 어댑터에서 답을 가져오고(sync) 승인된 제안을 적용(apply)합니다. decision-api 알림에 teachQueue 를 켜 두었으면 설명하기 대기열(제목·공개 링크만)을 앱에 보냅니다. 만료는 하지 않습니다(월요일 review 몫). 예약이 매시 20분에 돌립니다.',
@@ -65,7 +68,7 @@ async function main(argv) {
   if (!(cmd in HELP)) { console.error(`알 수 없는 명령: ${cmd}\n`); console.error(HELP._); return 2; }
   // teach has its own detailed help in src/teach.mjs
   if (cmd !== 'teach' && (rest.includes('--help') || rest.includes('-h'))) { console.log(HELP[cmd]); return 0; }
-  const args = parseArgs(rest, { string: ['vault', 'week', 'month', 'note', 'title', 'reason', 'limit'], bool: ['json', 'yes', 'dry-run', 'fresh', 'delivered', 'retry', 'run', 'all'] });
+  const args = parseArgs(rest, { string: ['vault', 'week', 'month', 'note', 'title', 'reason', 'limit', 'how', 'where'], bool: ['json', 'yes', 'dry-run', 'fresh', 'delivered', 'retry', 'run', 'all'] });
   const ctx = makeCtx({ vaultOverride: args.vault && cmd !== 'init' ? args.vault : undefined });
 
   switch (cmd) {
@@ -137,6 +140,23 @@ async function main(argv) {
       if (r.reason === 'not-pending' && !r.ok) { console.error(`${id}: 이미 ${r.proposal.status} 상태라 바꾸지 않았습니다`); return 1; }
       console.log(`${r.proposal.id}: ${r.proposal.status}`);
       return 0;
+    }
+    case 'approved': {
+      const { listUnexecuted } = await import('../src/approved.mjs');
+      const list = listUnexecuted(requireVault(ctx));
+      if (args.json) printJson(list);
+      else if (!list.length) console.log('실행 안 한 승인 지시문이 없습니다');
+      else for (const x of list) console.log(`${x.id}  (${(x.approvedAt || '').slice(0, 10)}${x.project ? ` · ${x.project}` : ''})  ${x.title}\n    → ${x.nextAction}`);
+      return 0;
+    }
+    case 'mark-applied': {
+      const { markApplied } = await import('../src/approved.mjs');
+      const id = args._[0];
+      if (!id || !args.how) { console.error(HELP['mark-applied']); return 2; }
+      const { withRunLock } = await import('../src/runlock.mjs');
+      // Under the run lock: an apply/todo delivery running now must not save an older copy over this mark.
+      try { const p = await withRunLock(requireVault(ctx), async () => markApplied(requireVault(ctx), id, { how: args.how, where: args.where })); console.log(`${p.id}: ${p.executed.how}${p.executed.where ? ` — ${p.executed.where}` : ''} (${p.status})`); return 0; }
+      catch (e) { console.error(e.message); return 1; }
     }
     case 'reclassify': {
       const { reclassify } = await import('../src/proposals.mjs');

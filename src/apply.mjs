@@ -60,7 +60,7 @@ export async function apply(ctx, { now = new Date(), onlyAuto = false } = {}) {
   const archiveRow = (p) => {
     if (!archivePlan) {
       recoverAside(vault, now);
-      const ps = listProposals(vault, { status: 'approved' }).filter((q) => q.payload?.op === 'archive_note' && isApplicable(q));
+      const ps = listProposals(vault, { status: 'approved' }).filter((q) => q.payload?.op === 'archive_note' && isApplicable(q) && !q.executed);
       const files = ps.map((q) => q.payload.file).filter((f) => typeof f === 'string');
       archivePlan = new Map(planArchive(vault, ps, { index: linkIndex(vault, files) }).map((r) => [r.id, r]));
     }
@@ -71,6 +71,8 @@ export async function apply(ctx, { now = new Date(), onlyAuto = false } = {}) {
   finishRelinks(vault, now);
   for (const p of listProposals(vault, { status: 'approved' })) {
     if (onlyAuto && !p.autoApplied) continue;
+    // `attic mark-applied --how skipped`: the owner decided not to carry it out; do not offer the instruction again.
+    if (p.executed) { result.skipped.push({ id: p.id, reason: `끝냄 표시됨 (${p.executed.how})` }); continue; }
     // Only proposals approved within createdAt + TTL may act (an old/expired approval must not).
     if (!isApplicable(p)) { result.skipped.push({ id: p.id, reason: 'TTL 밖이거나 결정 시각이 없는 승인' }); continue; }
     const op = p.payload?.op;
