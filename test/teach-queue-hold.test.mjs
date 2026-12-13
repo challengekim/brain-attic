@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { testCtx, startServer } from './helpers.mjs';
-import { createProposal, decide, expireStale, getProposal, listProposals, saveProposal, isOverdue, dueLabel } from '../src/proposals.mjs';
+import { createProposal, decide, expireStale, getProposal, listProposals, saveProposal, isOverdue, dueLabel, reclassify, isApplicable } from '../src/proposals.mjs';
 import { apply, queuedDuplicate } from '../src/apply.mjs';
 import * as api from '../src/notify/decision-api.mjs';
 import { resendUnsent } from '../src/notify/index.mjs';
@@ -47,6 +47,22 @@ test('a c card made before this change (expiresAt set) also waits', () => {
   assert.equal(getProposal(ctx.vault, c.id).status, 'pending');
 });
 
+test('a late «change class» on a c card is the owner\'s answer: approved normally, not marked auto-applied', async () => {
+  const ctx = testCtx();
+  const c = createProposal(ctx.vault, teachP('C', { url: 'https://e.test/c' }), T0).proposal;
+  const late = new Date(T0.getTime() + 30 * DAY);
+  const rc = reclassify(ctx.vault, c.id, 'b', { now: late });
+  assert.equal(rc.expiresAt, new Date(late.getTime() + 7 * DAY).toISOString());
+  const r = decide(ctx.vault, c.id, 'approved', { by: 'decision-api', now: late });
+  assert.equal(r.reason, undefined); assert.equal(r.proposal.autoApplied, undefined);
+  assert.equal(isApplicable(r.proposal), true);
+  // a c card left alone after its owner moved it to b: b's 7 days count from that move
+  const c2 = createProposal(ctx.vault, teachP('C2'), T0).proposal;
+  reclassify(ctx.vault, c2.id, 'b', { now: late });
+  assert.deepEqual(expireStale(ctx.vault, new Date(late.getTime() + 6 * DAY)), []);
+  assert.equal(expireStale(ctx.vault, new Date(late.getTime() + 8 * DAY))[0].id, c2.id);
+});
+
 // ---------------------------------------------------------------- 2. enqueue dedupe
 
 test('queuedDuplicate: url (normalized), same vault file, or title only when there is no url', () => {
@@ -85,12 +101,13 @@ test('apply: the same article approved twice (two weeks, two wordings) is queued
 
 // ---------------------------------------------------------------- 3. LCC card stays answerable
 
-function mockApp({ rejectHold = false, answers = () => [] } = {}) {
+function mockApp({ rejectHold = false, failPost = false, answers = () => [] } = {}) {
   const log = [];
   return startServer((req, res, body) => {
     const e = { method: req.method, url: req.url, body: body ? JSON.parse(body) : null };
     log.push(e);
     res.setHeader('content-type', 'application/json');
+    if (req.method === 'POST' && failPost) { res.statusCode = 502; return res.end('{"ok":false}'); }
     if (req.method === 'POST' && rejectHold && e.body?.holdUntilAnswered !== undefined) { res.statusCode = 400; return res.end('{"ok":false}'); }
     if (req.method === 'GET') return res.end(JSON.stringify({ data: { answers: answers() } }));
     res.end('{"ok":true}');
@@ -145,12 +162,59 @@ test('a c card the app would hide after 7 days is sent again under a new id; an 
   assert.ok(app.log.some((e) => e.method === 'PATCH' && e.body.changeIds.includes(c.id)));
 });
 
+test('after many re-issues (12, about 72 days) an answer on the very first copy still counts', async () => {
+  const ctx = testCtx({ env: { T: 'tok' } });
+  const c = createProposal(ctx.vault, teachP('C'), T0).proposal;
+  const s = await mockApp({ rejectHold: true });
+  for (let i = 0; i <= 12; i++) await api.publish(ctx, cfgFor(s), [getProposal(ctx.vault, c.id)], { now: new Date(T0.getTime() + i * 6 * DAY) });
+  await s.close();
+  const rec = getProposal(ctx.vault, c.id).external['decision-api'];
+  assert.equal(rec.changeId, `${c.id}-r12`); assert.equal(rec.previous.length, 12); assert.equal(rec.since, T0.toISOString());
+  const app = await mockApp({ answers: () => [{ changeId: c.id, kind: 'knowledge', approved: true, answeredAt: new Date(T0.getTime() + DAY).toISOString() }] });
+  const r = await api.pull({ ...ctx, config: {} }, cfgFor(app));
+  await app.close();
+  assert.deepEqual(r.changed, [c.id]);
+  assert.equal(getProposal(ctx.vault, c.id).status, 'approved');
+  // a copy number we never sent, or another generation, is not this card
+  const ctx2 = testCtx({ env: { T: 'tok' } });
+  const c2 = createProposal(ctx2.vault, teachP('C2'), T0).proposal;
+  const s2 = await mockApp({ rejectHold: true });
+  await api.publish(ctx2, cfgFor(s2), [getProposal(ctx2.vault, c2.id)], { now: T0 });
+  await s2.close();
+  const app2 = await mockApp({ answers: () => [{ changeId: `${c2.id}-r5`, kind: 'knowledge', approved: true }, { changeId: `${c2.id}-g2`, kind: 'knowledge', approved: true }] });
+  const r2 = await api.pull({ ...ctx2, config: {} }, cfgFor(app2));
+  await app2.close();
+  assert.deepEqual(r2.changed, []);
+  assert.equal(getProposal(ctx2.vault, c2.id).status, 'pending');
+});
+
+test('the app stored the card but our POST failed: an answer given before the retry still counts', async () => {
+  const ctx = testCtx({ env: { T: 'tok' } });
+  const c = createProposal(ctx.vault, teachP('C'), T0).proposal;
+  const down = await mockApp({ failPost: true });
+  await assert.rejects(() => api.publish(ctx, cfgFor(down), [getProposal(ctx.vault, c.id)], { now: T0 }));
+  await down.close();
+  assert.equal(getProposal(ctx.vault, c.id).external['decision-api'].attemptAt, T0.toISOString());
+  assert.equal(api.isPublished(getProposal(ctx.vault, c.id), T0), false);
+  const retryAt = new Date(T0.getTime() + 2 * 3600000);
+  const up = await mockApp();
+  await api.publish(ctx, cfgFor(up), [getProposal(ctx.vault, c.id)], { now: retryAt });
+  await up.close();
+  assert.equal(getProposal(ctx.vault, c.id).external['decision-api'].since, T0.toISOString());
+  const app = await mockApp({ answers: () => [{ changeId: c.id, kind: 'knowledge', approved: true, answeredAt: new Date(T0.getTime() + 3600000).toISOString() }] });
+  const r = await api.pull({ ...ctx, config: {} }, cfgFor(app));
+  await app.close();
+  assert.deepEqual(r.changed, [c.id]);
+});
+
 test('a c card the app keeps (hold: true) is never re-issued; b/d cards are never re-issued', () => {
   const ctx = testCtx();
   const c = createProposal(ctx.vault, teachP('C'), T0).proposal;
   const late = new Date(T0.getTime() + 40 * DAY);
   assert.equal(api.isPublished({ ...c, external: { 'decision-api': { sentAt: T0.toISOString(), changeId: c.id, hold: true } } }, late), true);
   assert.equal(api.isPublished({ ...c, external: { 'decision-api': { sentAt: T0.toISOString(), changeId: c.id } } }, late), false);
+  // an unreadable sentAt counts as old (sent again), never as «still visible» forever
+  assert.equal(api.isPublished({ ...c, external: { 'decision-api': { sentAt: 'garbage', changeId: c.id } } }, T0), false);
   const b = { payload: { op: 'note_auto' }, external: { 'decision-api': { sentAt: T0.toISOString() } } };
   assert.equal(api.isPublished(b, late), true);
 });
@@ -211,11 +275,24 @@ test('--save-session keeps the full explanation (and diagram) given in the sessi
   assert.ok(md.includes(diagram));
   const saved = JSON.parse(fs.readFileSync(path.join(vault, '_attic', 'teach', 'prompt-caching.pack.json'), 'utf8'));
   assert.equal(saved.sessions[0].explanation, full);
-  // same text as the pack's explanation is not stored twice; a non-string is refused
+  // same text as the pack's explanation: kept in the session record, not shown twice on the page
+  const pageOf = () => fs.readFileSync(path.join(vault, '_attic', 'teach', 'prompt-caching.md'), 'utf8');
+  const count = (t, re) => (t.match(re) || []).length;
   fs.writeFileSync(f, JSON.stringify({ pack: PACK, session: { quizCorrect: 1, explanation: ` ${PACK.explanation} `, diagram_mermaid: PACK.diagram_mermaid, answers: [{ prompt: 'p', answer: 'a', grade: GRADE }] } }));
   assert.equal(await teach(['--save-session', f], ctx), 0);
   const s2 = JSON.parse(fs.readFileSync(path.join(vault, '_attic', 'teach', 'prompt-caching.pack.json'), 'utf8')).sessions[1];
-  assert.equal(s2.explanation, undefined); assert.equal(s2.diagram_mermaid, undefined);
+  assert.equal(s2.explanation, PACK.explanation.trim()); assert.equal(s2.diagram_mermaid, PACK.diagram_mermaid.trim());
+  assert.equal(count(pageOf(), /#### 이 세션에서 풀어 쓴 설명/g), 1);
+  // a later save with a different pack (same title) must not lose session 2's text: it now shows on the page
+  const PACK2 = { ...PACK, explanation: '완전히 다른 새 설명입니다.', diagram_mermaid: 'flowchart LR\n  X-->Y' };
+  fs.writeFileSync(f, JSON.stringify({ pack: PACK2, session: { quizCorrect: 1, answers: [{ prompt: 'p', answer: 'a', grade: GRADE }] } }));
+  assert.equal(await teach(['--save-session', f], ctx), 0);
+  const page3 = pageOf();
+  assert.equal(count(page3, /#### 이 세션에서 풀어 쓴 설명/g), 2);
+  assert.ok(page3.includes(PACK.explanation.trim().split('\n')[0]));
+  assert.ok(page3.includes(PACK.diagram_mermaid.trim()));
+  const all = JSON.parse(fs.readFileSync(path.join(vault, '_attic', 'teach', 'prompt-caching.pack.json'), 'utf8')).sessions;
+  assert.deepEqual(all.map((x) => Boolean(x.explanation)), [true, true, false]);
   fs.writeFileSync(f, JSON.stringify({ pack: PACK, session: { quizCorrect: 1, explanation: { x: 1 }, answers: [{ prompt: 'p', answer: 'a', grade: GRADE }] } }));
   await assert.rejects(() => teach(['--save-session', f], ctx), /session\.explanation/);
   // the skill tells the conversation to send it
@@ -227,11 +304,29 @@ test('nestHeadings: shifts headings, caps at h6, leaves fenced code alone', () =
   assert.equal(nestHeadings('# A\ntext\n### B', 3), '### A\ntext\n##### B');
   assert.equal(nestHeadings('#### deep', 5), '###### deep');
   assert.equal(nestHeadings('~~~\n# c\n~~~\n# d', 2), '~~~\n# c\n~~~\n## d');
+  // a fence closes only with the same character, at least as long, and nothing after it
+  assert.equal(nestHeadings('~~~~\n~~~\n# literal\n~~~~\n# h', 2), '~~~~\n~~~\n# literal\n~~~~\n## h');
+  assert.equal(nestHeadings('```js\n``` not a close\n# literal\n```\n# h', 2), '```js\n``` not a close\n# literal\n```\n## h');
+});
+
+test('apply: a queue file that is not a list is never overwritten; the proposal waits (approved) with an error', async () => {
+  for (const bad of ['{"items":[{"title":"keep me"}]}', '[{"title":"half', 'null']) {
+    const ctx = testCtx();
+    ensureSkeleton(ctx.vault);
+    const f = atticPath(ctx.vault, 'teach', 'queue.json');
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.writeFileSync(f, bad);
+    const p = approve(ctx, teachP('New', { url: 'https://e.test/new' }));
+    const r = await apply(ctx, { now: T0 });
+    assert.equal(fs.readFileSync(f, 'utf8'), bad, bad);
+    assert.equal(r.errors.length, 1); assert.match(r.errors[0].error, /queue\.json/);
+    assert.equal(getProposal(ctx.vault, p.id).status, 'approved');
+  }
 });
 
 // ---------------------------------------------------------------- 6. queue in the app (LCC 읽을거리)
 
-test('queueSnapshot: titles and public links only — no vault paths, no bodies; private notes only counted', () => {
+test('queueSnapshot: titles and public links only — no vault paths, no bodies; private notes stay here', () => {
   const q = [
     { proposalId: 'attic-111111111111', title: 'Public article', url: 'https://e.test/a', kind: 'vault', file: 'Refs/a.md', project: 'hivemind', minutes: 30, queuedAt: '2026-10-18T23:30:02.911Z', body: 'SECRET' },
     { proposalId: 'attic-222222222222', title: 'Saved newsletter', url: '', kind: 'vault', file: 'Refs/News/b.md', minutes: 40, queuedAt: 'bad' },
@@ -239,41 +334,79 @@ test('queueSnapshot: titles and public links only — no vault paths, no bodies;
     { proposalId: 'attic-444444444444', title: 'escape', url: '', kind: 'vault', file: 'Refs/../Private/e.md' },
     { title: 'topic only', url: '', kind: 'topic' },
     { title: 'js link', url: 'javascript:alert(1)' },
+    { proposalId: 'attic-555555555555', title: 'Absolute outside', url: '', kind: 'vault', file: '/Refs/outside.md' },
+    { proposalId: 'attic-666666666666', title: 'Dot segment', url: '', kind: 'vault', file: 'Refs/./x.md' },
+    { proposalId: 'attic-777777777777', title: 'Public with odd project', url: 'https://e.test/p', project: '/Users/me/Private/plan.md' },
     null,
   ];
   const s = queueSnapshot(q, teachQueueOpts({ teachQueue: { publicFolders: ['Refs'] } }));
-  assert.equal(s.total, 6); assert.equal(s.withheld, 4);
+  assert.equal(s.withheld, 6);
   assert.deepEqual(s.items, [
-    { key: 'attic-111111111111', title: 'Public article', url: 'https://e.test/a', minutes: 30, queuedAt: '2026-10-18T23:30:02.911Z', project: 'hivemind' },
-    { key: 'attic-222222222222', title: 'Saved newsletter', url: '', minutes: 40, queuedAt: null, project: null },
+    { proposalId: 'attic-111111111111', title: 'Public article', url: 'https://e.test/a', minutes: 30, queuedAt: '2026-10-18T23:30:02.911Z', project: 'hivemind', kind: 'vault' },
+    { proposalId: 'attic-222222222222', title: 'Saved newsletter', url: '', minutes: 40, queuedAt: null, project: null, kind: 'vault' },
+    { proposalId: 'attic-777777777777', title: 'Public with odd project', url: 'https://e.test/p', minutes: null, queuedAt: null, project: null },
   ]);
-  const text = JSON.stringify(s);
-  for (const leak of ['SECRET', 'Refs/', 'Private', 'My diary']) assert.ok(!text.includes(leak), leak);
+  const text = JSON.stringify(s.items);
+  for (const leak of ['SECRET', 'Refs/', 'Private', 'My diary', 'outside', 'Users']) assert.ok(!text.includes(leak), leak);
+  assert.deepEqual(teachQueueOpts({ teachQueue: { publicFolders: ['/abs', '../up', 'a/../b', 'Refs/'] } }), { publicFolders: ['Refs/'] });
   assert.equal(teachQueueOpts({}), null);
   assert.deepEqual(teachQueueOpts({ teachQueue: true }), { publicFolders: [] });
+  assert.equal(queueSnapshot(Array.from({ length: 600 }, (_, i) => ({ title: `t${i}`, url: `https://e.test/${i}` }))).items.length, 500);
+  assert.deepEqual(queueSnapshot({ not: 'a list' }), { items: [], withheld: 0 });
 });
 
-test('pushTeachQueue: PUT snapshot when it changed or once a day; 404 (app not ready) is quiet; off unless teachQueue', async () => {
+test('pushTeachQueue: PUT …/teach-queue/sync with {collectedAt, items} every tick; empty queue clears; 404 quiet; other errors warn; off unless teachQueue', async () => {
   const log = [];
   let status = 404;
-  const s = await startServer((req, res, body) => { log.push({ method: req.method, url: req.url, auth: req.headers.authorization, body: JSON.parse(body || 'null') }); res.statusCode = status; res.end('{}'); });
-  const ctx = testCtx({ env: { T: 'tok' }, config: { notifiers: [{ type: 'decision-api', baseUrl: s.url, tokenEnv: 'T', teachQueue: true }] } });
+  const s = await startServer((req, res, body) => { log.push({ method: req.method, url: req.url, auth: req.headers.authorization, body: JSON.parse(body || 'null') }); res.statusCode = status; res.end('{"ok":true,"data":{"changed":true,"count":1}}'); });
+  const warns = [];
+  const ctx = testCtx({ env: { T: 'tok' }, config: { notifiers: [{ type: 'decision-api', baseUrl: s.url + '/', tokenEnv: 'T', teachQueue: true }] } });
+  ctx.log = { info() {}, warn: (m) => warns.push(m) };
   ensureSkeleton(ctx.vault);
-  fs.writeFileSync(atticPath(ctx.vault, 'teach', 'queue.json'), JSON.stringify([{ proposalId: 'attic-111111111111', title: 'A', url: 'https://e.test/a', minutes: 20 }]));
+  fs.writeFileSync(atticPath(ctx.vault, 'teach', 'queue.json'), JSON.stringify([{ proposalId: 'attic-111111111111', title: 'A', url: 'https://e.test/a', minutes: 20, kind: 'url' }]));
   const t = new Date('2026-12-08T10:00:00Z');
   assert.deepEqual(await pushTeachQueue(ctx, t), [{ type: 'decision-api', ok: true, sent: 0, skipped: 'no-endpoint' }]);
-  assert.equal((await pushTeachQueue(ctx, new Date(t.getTime() + 3600000)))[0].skipped, 'unchanged'); // 404: retried hours later, not every tick
+  assert.deepEqual(warns, []);
   status = 200;
-  assert.equal((await pushTeachQueue(ctx, new Date(t.getTime() + 7 * 3600000)))[0].sent, 1);
+  assert.deepEqual(await pushTeachQueue(ctx, t), [{ type: 'decision-api', ok: true, sent: 1, withheld: 0 }]);
   const put = log.at(-1);
-  assert.equal(put.method, 'PUT'); assert.equal(put.url, '/api/reading/teach-queue'); assert.equal(put.auth, 'Bearer tok');
+  assert.equal(put.method, 'PUT'); assert.equal(put.url, '/api/reading/teach-queue/sync'); assert.equal(put.auth, 'Bearer tok');
+  assert.deepEqual(Object.keys(put.body).sort(), ['collectedAt', 'items']);
+  assert.equal(put.body.collectedAt, t.toISOString());
   assert.deepEqual(put.body.items.map((x) => x.title), ['A']);
-  assert.equal((await pushTeachQueue(ctx, new Date(t.getTime() + 8 * 3600000)))[0].skipped, 'unchanged');
-  fs.writeFileSync(atticPath(ctx.vault, 'teach', 'queue.json'), '[]'); // the queue changed: sent at once (an empty list clears the app)
-  assert.equal((await pushTeachQueue(ctx, new Date(t.getTime() + 9 * 3600000)))[0].sent, 0);
+  fs.writeFileSync(atticPath(ctx.vault, 'teach', 'queue.json'), '[]');
+  await pushTeachQueue(ctx, t);
   assert.deepEqual(log.at(-1).body.items, []);
+  status = 400;
+  assert.equal((await pushTeachQueue(ctx, t))[0].ok, false);
+  assert.equal(warns.length, 1);
+  // a broken queue file is an error, never an empty list (that would clear the app's list)
+  status = 200;
+  const before = log.length;
+  fs.writeFileSync(atticPath(ctx.vault, 'teach', 'queue.json'), '{"items":[{"title":"A"}]}');
+  const broken = await pushTeachQueue(ctx, t);
+  assert.equal(broken[0].ok, false); assert.match(broken[0].error, /queue\.json/);
+  assert.equal(log.length, before);
   const n = log.length;
   assert.deepEqual(await pushTeachQueue({ ...ctx, config: { notifiers: [{ type: 'decision-api', baseUrl: s.url, tokenEnv: 'T' }] } }, t), []);
   assert.equal(log.length, n);
+  await s.close();
+});
+
+test('pushTeachQueue: logs LCC «rejected» (> 0) and «stale» from the response, keeps ok', async () => {
+  let reply = { ok: true, data: { changed: true, count: 3, rejected: 2 } };
+  const s = await startServer((req, res) => { res.end(JSON.stringify(reply)); });
+  const warns = [], infos = [];
+  const ctx = testCtx({ env: { T: 'tok' }, config: { notifiers: [{ type: 'decision-api', baseUrl: s.url, tokenEnv: 'T', teachQueue: true }] } });
+  ctx.log = { info: (m) => infos.push(m), warn: (m) => warns.push(m) };
+  ensureSkeleton(ctx.vault);
+  fs.writeFileSync(atticPath(ctx.vault, 'teach', 'queue.json'), JSON.stringify([{ proposalId: 'attic-111111111111', title: 'A', url: 'https://e.test/a' }]));
+  const r1 = await pushTeachQueue(ctx, T0);
+  assert.equal(r1[0].ok, true); assert.equal(r1[0].rejected, 2);
+  assert.equal(warns.length, 1); assert.match(warns[0], /2/);
+  reply = { ok: true, data: { changed: false, count: 3, rejected: 0, stale: true } };
+  const r2 = await pushTeachQueue(ctx, T0);
+  assert.equal(r2[0].ok, true); assert.equal(r2[0].stale, true);
+  assert.equal(warns.length, 1); assert.equal(infos.length, 1); assert.match(infos[0], /stale|더 새/);
   await s.close();
 });

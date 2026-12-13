@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import { saveConfig } from './config.mjs';
 import { requireVault } from './config.mjs';
-import { atticPath, ensureSkeleton, writeAttic, writeAtticJson } from './vault.mjs';
+import { atticPath, ensureSkeleton, readTeachQueue, writeAttic, writeAtticJson } from './vault.mjs';
 import { isApplicable, listProposals, saveProposal } from './proposals.mjs';
 import { normalizeUrl, readJson } from './util.mjs';
 import { sourceName, sourceUrl } from './collect.mjs';
@@ -93,14 +93,14 @@ export async function apply(ctx, { now = new Date(), onlyAuto = false } = {}) {
         config.triage = { ...config.triage, weeklyMinutes: w }; configDirty = true;
         awaitingConfig.push({ p, op });
       } else if (op === 'queue_teach') {
-        const q = readJson(atticPath(vault, 'teach', 'queue.json'), []);
+        const q = readTeachQueue(vault); // throws on a broken file: the proposal stays approved with an error
         // kind decides later how --next may read this item; an unknown/missing kind is inferred (http(s) url -> url, else topic).
         const kind = ['url', 'vault', 'topic'].includes(p.payload.kind) ? p.payload.kind : (/^https?:\/\//i.test(p.payload.url || '') ? 'url' : 'topic');
         const file = kind === 'vault' && typeof p.payload.file === 'string' ? p.payload.file : undefined;
         const item = { proposalId: p.id, title: p.payload.title, url: p.payload.url || '', kind, ...(file ? { file } : {}), project: p.payload.project || null, minutes: p.payload.minutes || null, queuedAt: now.toISOString() };
         // Already queued (this proposal, or another one about the same article): the proposal still ends applied.
-        const dup = queuedDuplicate(Array.isArray(q) ? q : [], item);
-        if (!dup) { const list = Array.isArray(q) ? q : []; list.push(item); writeAtticJson(vault, 'teach/queue.json', list); }
+        const dup = queuedDuplicate(q, item);
+        if (!dup) { q.push(item); writeAtticJson(vault, 'teach/queue.json', q); }
         else if (dup.proposalId !== p.id) p.queuedAs = dup.proposalId;
         p.status = 'applied'; p.appliedAt = now.toISOString(); saveProposal(vault, p);
         result.applied.push({ id: p.id, op, ...(p.autoApplied ? { auto: true } : {}), ...(dup && dup.proposalId !== p.id ? { duplicateOf: dup.proposalId } : {}) });

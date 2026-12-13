@@ -26,6 +26,8 @@ export function unwrapAnswers(body) {
 
 // The app hides a card DECISION_TTL_DAYS (7) after it got it; a card that waits for an answer is sent again before that.
 export const REISSUE_AFTER_MS = 6 * 86400000;
+// Earlier copies of a re-issued card that are still recognised (6 days each: about 2 years).
+const MAX_PREVIOUS = 120;
 
 /**
  * Already published through this adapter and still visible in the app. A card that waits for an answer but was sent
@@ -35,7 +37,9 @@ export const REISSUE_AFTER_MS = 6 * 86400000;
 export const isPublished = (p, now = new Date()) => {
   const r = p.external?.['decision-api'];
   if (!r?.sentAt) return false;
-  if (holdsForAnswer(p) && r.hold !== true && now.getTime() - Date.parse(r.sentAt) >= REISSUE_AFTER_MS) return false;
+  const sentMs = Date.parse(r.sentAt);
+  // An unreadable sentAt counts as old (sent again), never as «still visible» forever.
+  if (holdsForAnswer(p) && r.hold !== true && (!Number.isFinite(sentMs) || now.getTime() - sentMs >= REISSUE_AFTER_MS)) return false;
   return true;
 };
 
@@ -47,8 +51,17 @@ export async function publish(ctx, cfg, proposals, { now = new Date() } = {}) {
     const p = freshPending(ctx.vault, given);
     if (!p || isPublished(p, now)) continue; // already sent: same id is idempotent anyway
     // A re-issue (see isPublished): a new id, and the earlier ids stay recognised so an answer given there still counts.
-    const prev = p.external?.['decision-api']?.sentAt ? p.external['decision-api'] : null;
+    const last = p.external?.['decision-api'] || null;
+    const prev = last?.sentAt ? last : null;
     const reissue = prev ? (prev.reissue || 0) + 1 : 0;
+    // The first time this generation reached for the app. A POST that failed may still have stored the card there,
+    // so an answer given after that moment counts (see pull). Recorded before sending, for cards that wait for an answer.
+    const since = last?.since || last?.attemptAt || prev?.sentAt || now.toISOString();
+    if (holdsForAnswer(p) && !last?.since && !last?.attemptAt && !prev) {
+      const rec = { attemptAt: since };
+      given.external = { ...given.external, 'decision-api': rec };
+      recordSent(ctx.vault, p, 'decision-api', rec);
+    }
     const changeId = reissue ? `${changeIdOf(p)}-r${reissue}` : changeIdOf(p);
     const offer = reclassifyOffer(p);
     const body = { changeId, kind: kindOf(cfg), summary: summaryLines(p), payload: { ...p.payload, proposalKind: p.kind }, ...(offer ? { reclassify: offer } : {}) };
@@ -60,8 +73,8 @@ export async function publish(ctx, cfg, proposals, { now = new Date() } = {}) {
       hold = false;
       await http(ctx, endpoint(cfg), { method: 'POST', headers, json: body });
     }
-    const record = { sentAt: now.toISOString(), changeId, ...(holdsForAnswer(p) ? { hold } : {}),
-      ...(prev ? { reissue, previous: [...(prev.previous || []), { changeId: prev.changeId, sentAt: prev.sentAt }].slice(-10) } : {}) };
+    const record = { sentAt: now.toISOString(), changeId, since, ...(holdsForAnswer(p) ? { hold } : {}),
+      ...(prev ? { reissue, previous: [...(prev.previous || []), { changeId: prev.changeId, sentAt: prev.sentAt }].slice(-MAX_PREVIOUS) } : {}) };
     given.external = { ...given.external, 'decision-api': record };
     recordSent(ctx.vault, p, 'decision-api', record);
     sent++;
@@ -106,7 +119,9 @@ export async function pull(ctx, cfg) {
     // An earlier copy of a re-issued card (same content, same generation) is still this card.
     const copy = (sent.changeId || p.id) === a.changeId ? sent : (sent.previous || []).find((x) => x?.changeId === a.changeId);
     const answeredAt = a.answeredAt ? Date.parse(a.answeredAt) : NaN;
-    if (!copy || (Number.isFinite(answeredAt) && answeredAt < Date.parse(copy.sentAt))) {
+    // Lower bound: the first attempt of this generation (a failed POST may have stored the card), else the copy's send.
+    const fromMs = Date.parse(sent.since || copy?.sentAt);
+    if (!copy || (Number.isFinite(answeredAt) && Number.isFinite(fromMs) && answeredAt < fromMs)) {
       ignored.push(a.changeId); ackIds.push(a.changeId); continue;
     }
     // The decision was made at answeredAt, so the deadline is judged at that moment, not at pull time: an answer given in
