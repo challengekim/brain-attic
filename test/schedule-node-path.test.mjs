@@ -72,3 +72,71 @@ test('schedule install --dry-run writes no Cellar path into plists or crontab', 
   const l = await schedule(testCtx(), 'install', { dryRun: true, platform: 'linux', nodePath: cellarNode });
   assert.doesNotMatch(l.crontab, /Cellar/);
 });
+
+test('stableNodePath checks every PATH node, skipping Cellar and relative entries', () => {
+  const { prefix, cellarNode } = fakeBrew({ binLink: false, optLink: false });
+  const dir = path.join(prefix, 'elsewhere'); fs.mkdirSync(dir);
+  fs.symlinkSync(cellarNode, path.join(dir, 'node'));
+  const rel = path.relative(process.cwd(), dir);
+  const PATH = [path.dirname(cellarNode), rel, dir].join(':');
+  assert.equal(stableNodePath(cellarNode, { env: { PATH } }), path.join(dir, 'node'));
+});
+
+test('a directory merely named Cellar is not treated as Homebrew', () => {
+  assert.equal(stableNodePath('/work/Cellar/tools/bin/node', { env: { PATH: '' } }), '/work/Cellar/tools/bin/node');
+  assert.doesNotThrow(() => renderCronBlock({ ...opt, nodePath: '/work/Cellar/tools/bin/node' }));
+});
+
+// --- crontab: never overwrite a crontab that could not be read ---
+function fakeCrontab(mode, initial = '') {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'attic-cron-'));
+  fs.writeFileSync(path.join(dir, 'tab'), initial);
+  const bin = path.join(dir, 'crontab');
+  fs.writeFileSync(bin, `#!/bin/sh
+D='${dir}'
+if [ "$1" = "-l" ]; then
+  case '${mode}' in
+    fail) echo "crontab: permission denied" >&2; exit 2;;
+    none) echo "crontab: no crontab for u" >&2; exit 1;;
+    *) cat "$D/tab"; exit 0;;
+  esac
+fi
+if [ "$1" = "-" ]; then cat > "$D/tab"; echo w >> "$D/writes"; exit 0; fi
+exit 3
+`);
+  fs.chmodSync(bin, 0o755);
+  const ctx = testCtx({ env: { PATH: `${dir}:${process.env.PATH}` } });
+  return { ctx, tab: () => fs.readFileSync(path.join(dir, 'tab'), 'utf8'), wrote: () => fs.existsSync(path.join(dir, 'writes')) };
+}
+const linux = { platform: 'linux', nodePath: '/usr/local/bin/node' };
+
+test('linux install stops when crontab -l fails for another reason, and writes nothing', async () => {
+  const f = fakeCrontab('fail', '0 1 * * * backup.sh\n');
+  await assert.rejects(schedule(f.ctx, 'install', linux), /crontab/);
+  assert.equal(f.wrote(), false);
+  assert.equal(f.tab(), '0 1 * * * backup.sh\n');
+  await assert.rejects(schedule(f.ctx, 'uninstall', linux), /crontab/);
+  assert.equal(f.wrote(), false);
+});
+
+test('linux install treats «no crontab for» as empty', async () => {
+  const f = fakeCrontab('none');
+  const r = await schedule(f.ctx, 'install', linux);
+  assert.equal(r.installed, true);
+  assert.match(f.tab(), /^# >>> brain-attic >>>/);
+});
+
+test('linux install keeps other cron lines', async () => {
+  const f = fakeCrontab('ok', '0 1 * * * backup.sh\n');
+  await schedule(f.ctx, 'install', linux);
+  assert.ok(f.tab().startsWith('0 1 * * * backup.sh\n'));
+  assert.match(f.tab(), /brain-attic/);
+});
+
+test('linux uninstall --dry-run reads the installed crontab', async () => {
+  const f = fakeCrontab('ok', '0 1 * * * backup.sh\n');
+  await schedule(f.ctx, 'install', linux);
+  const r = await schedule(f.ctx, 'uninstall', { ...linux, dryRun: true });
+  assert.ok(r.jobs.every((j) => j.wouldRemove === true));
+  assert.equal(r.crontab, '0 1 * * * backup.sh\n');
+});

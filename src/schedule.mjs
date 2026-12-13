@@ -36,7 +36,7 @@ export const labelOf = (job) => `com.brain-attic.${job.name}`;
 
 // Homebrew keeps each version in <prefix>/Cellar/<formula>/<version>/; `brew upgrade` deletes the old one.
 const CELLAR_RE = /(?:^|\/)Cellar\/([^/]+)\/[^/]+\/bin\/node$/;
-const isCellar = (p) => /(?:^|\/)Cellar\//.test(String(p));
+const isCellar = (p) => CELLAR_RE.test(String(p));
 function refuseCellar(nodePath) {
   if (isCellar(nodePath)) throw new Error(`Homebrew Cellar 경로는 버전이 박혀 brew upgrade 뒤 사라집니다: ${nodePath} — /opt/homebrew/bin/node 같은 고정 경로를 쓰세요`);
 }
@@ -50,12 +50,10 @@ export function stableNodePath(execPath = process.execPath, { env = process.env 
   if (!isCellar(execPath)) return execPath;
   const real = (p) => { try { return fs.realpathSync(p); } catch { return null; } };
   const target = real(execPath);
-  const m = execPath.match(CELLAR_RE);
   const prefix = execPath.slice(0, execPath.lastIndexOf('/Cellar/'));
-  const candidates = [path.join(prefix, 'bin', 'node')];
-  if (m) candidates.push(path.join(prefix, 'opt', m[1], 'bin', 'node'));
-  const onPath = which('node', env);
-  if (onPath) candidates.push(onPath);
+  const candidates = [path.join(prefix, 'bin', 'node'), path.join(prefix, 'opt', execPath.match(CELLAR_RE)[1], 'bin', 'node')];
+  // Every absolute PATH entry, not only the first hit: PATH may list the Cellar dir before a stable link.
+  for (const dir of (env.PATH || '').split(path.delimiter)) if (path.isAbsolute(dir)) candidates.push(path.join(dir, 'node'));
   for (const c of candidates) if (!isCellar(c) && target && real(c) === target) return c;
   throw new Error(`node 가 Homebrew Cellar 경로(${execPath})에서 실행됐고, 같은 node 를 가리키는 고정 경로(${candidates.join(', ')})를 찾지 못했습니다`);
 }
@@ -126,6 +124,17 @@ export function stripBlock(existing) {
   return existing.replace(re, '');
 }
 
+/**
+ * Current crontab text. «no crontab for <user>» means empty; any other failure throws, because writing
+ * a block over a crontab we could not read would wipe the user's other jobs.
+ */
+async function readCrontab(env) {
+  const r = await run('crontab', ['-l'], { env });
+  if (r.code === 0) return r.stdout;
+  if (/no crontab for/i.test(r.stderr)) return '';
+  throw new Error(`crontab -l 실패(코드 ${r.code}) — 기존 예약 작업을 지우지 않도록 멈춥니다: ${String(r.stderr).trim()}`);
+}
+
 export async function schedule(ctx, action, { dryRun = false, platform = process.platform, nodePath: execPath = process.execPath } = {}) {
   const home = ctx.home || homeDir(ctx.env);
   const out = [];
@@ -159,7 +168,8 @@ export async function schedule(ctx, action, { dryRun = false, platform = process
   }
   // linux / other: crontab. Same result shape as macOS: { platform, action, dryRun, jobs: [{ job, ... }], ... }.
   if (!dryRun && !which('crontab', ctx.env)) throw new Error('crontab 명령이 없습니다');
-  const cur = dryRun && action !== 'status' ? '' : (await run('crontab', ['-l'], { env: ctx.env })).stdout;
+  // install --dry-run shows only the block (as before); uninstall/status read the real crontab when there is one.
+  const cur = dryRun && (action === 'install' || !which('crontab', ctx.env)) ? '' : await readCrontab(ctx.env);
   const block = action === 'install' ? renderCronBlock({ home, nodePath, extraEnv: configEnvFor(ctx) }) : '';
   const present = cur.includes(MARK_BEGIN);
   if (action === 'status') {
