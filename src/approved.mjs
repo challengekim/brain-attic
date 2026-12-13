@@ -14,16 +14,25 @@ const oneLine = (v, max) => (typeof v === 'string' ? v.replace(new RegExp(CONTRO
 const promptRel = (id) => `approved/${id}.prompt.md`;
 const projectOf = (v) => (typeof v === 'string' && /^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,63}$/u.test(v.trim()) ? v.trim() : null);
 
-const hasPrompt = (vault, p) => p.promptFile === promptRel(p.id) && PROMPT_RE.test(p.promptFile) && fs.existsSync(atticPath(vault, p.promptFile));
+// The instruction file exists. Missing → false; any other failure (permissions, …) is an error, not «not there».
+const hasPrompt = (vault, p) => {
+  if (p.promptFile !== promptRel(p.id) || !PROMPT_RE.test(p.promptFile)) return false;
+  try { return fs.statSync(atticPath(vault, p.promptFile)).isFile(); }
+  catch (e) { if (e.code === 'ENOENT') return false; throw new Error(`지시문을 확인할 수 없습니다: ${p.promptFile} (${e.message})`); }
+};
 
 /**
- * A title that may leave the machine: the proposal's own vault path (folders may hold spaces) and any other
- * «…/name.md» token become the bare note name.
+ * A title that may leave the machine. Anything that looks like it holds a path — «.md», a token starting with «/» or
+ * «~», a backslash, or a token with two or more «/» that is not a URL — is replaced whole (never partly scrubbed): by the
+ * proposal's note name when it has a vault file, else by «제안 <id>».
  */
-export function scrubPaths(text, file) {
-  let t = String(text ?? '');
-  if (typeof file === 'string' && file) t = t.split(file).join(path.posix.basename(file).replace(/\.md$/i, ''));
-  return t.replace(/[^\s"'`<>()\[\]]*\/([^\s/"'`<>()\[\]]+?)\.md\b/gi, '$1').replace(/([^\s/]+)\.md\b/gi, '$1');
+export function safeTitle(text, { file, id } = {}) {
+  const t = oneLine(text, 300);
+  const pathLike = /\.md\b/i.test(t) || /\\/.test(t) || /(^|[\s"'(\[<])[~/]/.test(t)
+    || t.split(/\s+/).some((tok) => !/^[a-z][a-z0-9+.-]*:\/\//i.test(tok) && (tok.match(/\//g) || []).length >= 2);
+  if (t && !pathLike) return t;
+  const name = typeof file === 'string' && file ? path.posix.basename(file).replace(/\.md$/i, '') : '';
+  return oneLine(name, 300) && !/[\\/]/.test(name) ? oneLine(name, 300) : `제안 ${id}`;
 }
 
 /** Every proposal file, strictly: a folder that cannot be read or a file that does not parse is an error, not «none». */
@@ -31,7 +40,8 @@ function readProposalsStrict(vault) {
   const dir = atticPath(vault, 'proposals');
   let names;
   try { names = fs.readdirSync(dir).filter((n) => n.endsWith('.json')); }
-  catch (e) { if (e.code === 'ENOENT') return []; throw new Error(`제안 폴더를 읽을 수 없습니다: ${e.message}`); }
+  // A missing folder too: `attic init` makes it, so its absence means a vault that is not what we think (never «none»).
+  catch (e) { throw new Error(`제안 폴더를 읽을 수 없습니다: ${e.message}`); }
   return names.map((n) => {
     let p;
     try { p = JSON.parse(fs.readFileSync(path.join(dir, n), 'utf8')); }
@@ -59,7 +69,7 @@ export function listUnexecuted(vault) {
     .filter((p) => p && typeof p === 'object' && p.status === 'approved' && typeof p.id === 'string' && !p.executed && hasPrompt(vault, p) && !p.todo)
     .map((p) => ({
       id: p.id,
-      title: oneLine(scrubPaths(p.payload?.title, p.payload?.file), 300) || oneLine(scrubPaths(p.summary?.[0], p.payload?.file), 300) || p.id,
+      title: safeTitle(oneLine(p.payload?.title, 300) || oneLine(p.summary?.[0], 300), { file: p.payload?.file, id: p.id }),
       project: projectOf(p.payload?.project),
       approvedAt: Number.isFinite(Date.parse(p.decidedAt)) ? new Date(p.decidedAt).toISOString() : null,
       nextAction: nextActionOf(p),

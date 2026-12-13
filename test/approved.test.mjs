@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import { testCtx, startServer } from './helpers.mjs';
 import { createProposal, decide, getProposal } from '../src/proposals.mjs';
 import { apply } from '../src/apply.mjs';
-import { listUnexecuted, markApplied, approvedSnapshot } from '../src/approved.mjs';
+import { listUnexecuted, markApplied, approvedSnapshot, safeTitle } from '../src/approved.mjs';
 import { pushTeachQueue } from '../src/notify/teach-queue.mjs';
 import { atticPath, ensureSkeleton } from '../src/vault.mjs';
 
@@ -99,7 +99,7 @@ test('vault paths never leave in titles: the proposal file path and any …/x.md
   await apply(ctx, { now: T0 });
   const text = JSON.stringify(approvedSnapshot(listUnexecuted(ctx.vault)));
   for (const leak of ['10_Knowledge', 'My Folder', 'Private/', '.md']) assert.ok(!text.includes(leak), leak);
-  assert.ok(text.includes('Secret plan')); assert.ok(text.includes('secret'));
+  assert.ok(text.includes('Secret plan')); assert.match(text, /제안 attic-[0-9a-f]{12}/); // no file: replaced whole
 });
 
 test('mark-applied: the file must be that proposal (id inside and prompt name match)', async () => {
@@ -151,4 +151,18 @@ test('a skipped archive card is not moved by `attic archive --run` / apply', asy
   const r = await runArchive(ctx, { now: T0 });
   assert.equal(r.moved.length, 0);
   assert.ok(fs.existsSync(`${ctx.vault}/Notes/old.md`));
+});
+
+test('round 2: a title that looks like it holds a path is replaced whole; a missing proposals folder is an error', async () => {
+  const cases = ['/Users/test/Vault/Private/Note.md', 'see Private/Secret plan.md', 'see ~/Vault/x', 'look at Private/Plans/strategy', 'C:\\Vault\\a.md'];
+  for (const t of cases) {
+    const out = safeTitle(t, { file: 'Notes/My Note.md', id: 'attic-111111111111' });
+    assert.equal(out, 'My Note', t);
+    assert.equal(safeTitle(t, { id: 'attic-111111111111' }), '제안 attic-111111111111', t);
+  }
+  for (const t of ['"improve" 제안의 승인율이 0% (0/10) 입니다. 분류/제안 기준을 조정할까요?', 'https://e.test/a/b/c 글', 'A/B 테스트']) assert.equal(safeTitle(t, { id: 'x' }), t);
+  const ctx = testCtx();
+  ensureSkeleton(ctx.vault);
+  fs.rmSync(atticPath(ctx.vault, 'proposals'), { recursive: true, force: true });
+  assert.throws(() => listUnexecuted(ctx.vault), /제안 폴더/);
 });
