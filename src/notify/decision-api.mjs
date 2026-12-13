@@ -26,8 +26,6 @@ export function unwrapAnswers(body) {
 
 // The app hides a card DECISION_TTL_DAYS (7) after it got it; a card that waits for an answer is sent again before that.
 export const REISSUE_AFTER_MS = 6 * 86400000;
-// Earlier copies of a re-issued card that are still recognised (6 days each: about 2 years).
-const MAX_PREVIOUS = 120;
 
 /**
  * Already published through this adapter and still visible in the app. A card that waits for an answer but was sent
@@ -53,16 +51,20 @@ export async function publish(ctx, cfg, proposals, { now = new Date() } = {}) {
     // A re-issue (see isPublished): a new id, and the earlier ids stay recognised so an answer given there still counts.
     const last = p.external?.['decision-api'] || null;
     const prev = last?.sentAt ? last : null;
-    const reissue = prev ? (prev.reissue || 0) + 1 : 0;
-    // The first time this generation reached for the app. A POST that failed may still have stored the card there,
-    // so an answer given after that moment counts (see pull). Recorded before sending, for cards that wait for an answer.
+    // A copy whose POST failed is retried under the same id: the app may have stored it, and an answer on it counts.
+    const retry = last?.attempt?.changeId ? last.attempt : null;
+    const reissue = retry ? (retry.reissue || 0) : prev ? (prev.reissue || 0) + 1 : 0;
+    const changeId = retry ? retry.changeId : reissue ? `${changeIdOf(p)}-r${reissue}` : changeIdOf(p);
+    // The first time this generation reached for the app (see pull).
     const since = last?.since || last?.attemptAt || prev?.sentAt || now.toISOString();
-    if (holdsForAnswer(p) && !last?.since && !last?.attemptAt && !prev) {
-      const rec = { attemptAt: since };
+    const copyAt = retry?.at || now.toISOString();
+    // Cards that wait for an answer record the copy before sending, so a POST that failed after the app stored it is
+    // still recognised. Other cards keep no record until a send succeeds.
+    if (holdsForAnswer(p) && !retry) {
+      const rec = { ...(last || { attemptAt: since }), attempt: { changeId, reissue, at: copyAt } };
       given.external = { ...given.external, 'decision-api': rec };
       recordSent(ctx.vault, p, 'decision-api', rec);
     }
-    const changeId = reissue ? `${changeIdOf(p)}-r${reissue}` : changeIdOf(p);
     const offer = reclassifyOffer(p);
     const body = { changeId, kind: kindOf(cfg), summary: summaryLines(p), payload: { ...p.payload, proposalKind: p.kind }, ...(offer ? { reclassify: offer } : {}) };
     let hold = holdsForAnswer(p);
@@ -73,8 +75,9 @@ export async function publish(ctx, cfg, proposals, { now = new Date() } = {}) {
       hold = false;
       await http(ctx, endpoint(cfg), { method: 'POST', headers, json: body });
     }
-    const record = { sentAt: now.toISOString(), changeId, since, ...(holdsForAnswer(p) ? { hold } : {}),
-      ...(prev ? { reissue, previous: [...(prev.previous || []), { changeId: prev.changeId, sentAt: prev.sentAt }].slice(-MAX_PREVIOUS) } : {}) };
+    // Every earlier copy stays recognised (a card waits with no end; about 60 entries a year).
+    const record = { sentAt: now.toISOString(), changeId, since, ...(copyAt !== now.toISOString() ? { copyAt } : {}), ...(holdsForAnswer(p) ? { hold } : {}),
+      ...(prev ? { reissue, previous: [...(prev.previous || []), { changeId: prev.changeId, sentAt: prev.copyAt || prev.sentAt }] } : {}) };
     given.external = { ...given.external, 'decision-api': record };
     recordSent(ctx.vault, p, 'decision-api', record);
     sent++;
@@ -117,10 +120,14 @@ export async function pull(ctx, cfg) {
     // Ours but for another generation, or answered before this generation was sent: stale.
     // Ack it so the app stops re-sending, but never apply it.
     // An earlier copy of a re-issued card (same content, same generation) is still this card.
-    const copy = (sent.changeId || p.id) === a.changeId ? sent : (sent.previous || []).find((x) => x?.changeId === a.changeId);
+    // A copy the app got: the current one, an earlier one, or one whose POST failed (the app may still have stored it).
+    const copyAt = (sent.changeId || p.id) === a.changeId ? (sent.copyAt || sent.sentAt)
+      : (sent.previous || []).find((x) => x?.changeId === a.changeId)?.sentAt
+      ?? (sent.attempt?.changeId === a.changeId ? sent.attempt.at : undefined);
+    const copy = copyAt !== undefined;
     const answeredAt = a.answeredAt ? Date.parse(a.answeredAt) : NaN;
-    // Lower bound: the first attempt of this generation (a failed POST may have stored the card), else the copy's send.
-    const fromMs = Date.parse(sent.since || copy?.sentAt);
+    // Lower bound: when that copy first reached for the app; for the first copy, the first attempt of this generation.
+    const fromMs = Date.parse(a.changeId === changeIdOf(p) ? (sent.since || copyAt) : copyAt);
     if (!copy || (Number.isFinite(answeredAt) && Number.isFinite(fromMs) && answeredAt < fromMs)) {
       ignored.push(a.changeId); ackIds.push(a.changeId); continue;
     }

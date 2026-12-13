@@ -68,7 +68,7 @@ export function readTeachQueue(vault) {
   try { text = fs.readFileSync(f, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return []; throw e; }
   let q;
   try { q = JSON.parse(text); } catch (e) { throw new Error(`_attic/teach/queue.json 을 읽을 수 없습니다(${e.message}) — 고친 뒤 다시 실행하세요`); }
-  if (!Array.isArray(q)) throw new Error('_attic/teach/queue.json 이 목록이 아닙니다 — 고친 뒤 다시 실행하세요');
+  if (!Array.isArray(q) || q.some((x) => !x || typeof x !== 'object' || Array.isArray(x))) throw new Error('_attic/teach/queue.json 이 항목 목록이 아닙니다 — 고친 뒤 다시 실행하세요');
   return q;
 }
 export function writeAtticJson(vault, rel, obj) { return writeAttic(vault, rel, JSON.stringify(obj, null, 2) + '\n'); }

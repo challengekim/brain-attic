@@ -15,6 +15,12 @@ export const MAX_ITEMS = 500;
 const KINDS = ['url', 'vault', 'topic'];
 
 const endpoint = (cfg) => `${String(cfg.baseUrl).replace(/\/+$/, '')}/api/reading/teach-queue/sync`;
+// An http(s) link with a real host right after «//» that parses as a URL; anything else is not a public link.
+const publicLink = (u) => {
+  const t = typeof u === 'string' ? u.trim() : '';
+  if (!t || t.length > 2000 || !/^https?:\/\/[^/?#\s@]+[^\s]*$/i.test(t)) return '';
+  try { const x = new URL(t); return x.hostname ? t : ''; } catch { return ''; }
+};
 const str = (v, max) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : null);
 const folderOf = (f) => String(f).trim().replace(/\/*$/, '/');
 // A vault-relative path only: no absolute path, no drive letter, no backslash, no '.'/'..' segment, no empty segment.
@@ -38,7 +44,7 @@ export function queueSnapshot(queue, { publicFolders = [] } = {}) {
   for (const q of Array.isArray(queue) ? queue : []) {
     if (!q || typeof q !== 'object') continue;
     const title = str(q.title, 300);
-    const url = typeof q.url === 'string' && /^https?:\/\/\S+$/i.test(q.url.trim()) && q.url.trim().length <= 2000 ? q.url.trim() : '';
+    const url = publicLink(q.url);
     const inPublic = relPath(q.file) && publicFolders.some((f) => q.file.startsWith(f));
     if (!title || (!url && !inPublic)) { withheld++; continue; }
     const minutes = Number.isInteger(q.minutes) && q.minutes >= 0 && q.minutes <= 1440 ? q.minutes : null;
@@ -64,6 +70,7 @@ export async function pushTeachQueue(ctx, now = new Date()) {
       catch (e) { if (e.message !== 'HTTP 404') throw e; out.push({ type: cfg.type, ok: true, sent: 0, skipped: 'no-endpoint' }); continue; }
       // 200 {ok, data:{changed, count, rejected, stale?}}: rejected = items the app dropped as unusable (the rest are
       // stored); stale = the app already holds a newer snapshot (a late retry) — neither is a failure.
+      if (res?.data?.ok === false) throw new Error(`앱이 받지 않았습니다: ${String(res.data.error || 'ok:false').slice(0, 200)}`);
       const d = res?.data?.data || {};
       const rejected = Number.isInteger(d.rejected) && d.rejected > 0 ? d.rejected : 0;
       if (rejected) ctx.log?.warn?.(`설명하기 대기열: 앱이 ${rejected}건을 받지 않았습니다 (${cfg.type})`);

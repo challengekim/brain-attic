@@ -410,3 +410,81 @@ test('pushTeachQueue: logs LCC «rejected» (> 0) and «stale» from the respons
   assert.equal(warns.length, 1); assert.equal(infos.length, 1); assert.match(infos[0], /stale|더 새/);
   await s.close();
 });
+
+// ---------------------------------------------------------------- review round 1 (PR #18)
+
+test('queueSnapshot: a link must parse with a host; junk links are not «public»', () => {
+  const s = queueSnapshot([
+    { proposalId: 'attic-1', title: 'Junk', url: 'https://?', kind: 'vault', file: 'Private/plan.md' },
+    { proposalId: 'attic-2', title: 'No host', url: 'http:///x' },
+    { proposalId: 'attic-3', title: 'Ok', url: 'https://e.test/a' },
+  ]);
+  assert.deepEqual(s.items.map((x) => x.title), ['Ok']);
+  assert.equal(s.withheld, 2);
+});
+
+test('readTeachQueue: a list holding non-objects is broken, never an empty queue', async () => {
+  const ctx = testCtx({ env: { T: 'tok' }, config: { notifiers: [{ type: 'decision-api', baseUrl: 'http://127.0.0.1:9', tokenEnv: 'T', teachQueue: true }] } });
+  ensureSkeleton(ctx.vault);
+  fs.writeFileSync(atticPath(ctx.vault, 'teach', 'queue.json'), '[null,42]');
+  ctx.log = { info() {}, warn() {} };
+  const r = await pushTeachQueue(ctx, T0);
+  assert.equal(r[0].ok, false); assert.match(r[0].error, /queue\.json/);
+});
+
+test('pushTeachQueue: 200 with {ok:false} is a failure', async () => {
+  const s = await startServer((req, res) => res.end('{"ok":false,"error":"nope"}'));
+  const ctx = testCtx({ env: { T: 'tok' }, config: { notifiers: [{ type: 'decision-api', baseUrl: s.url, tokenEnv: 'T', teachQueue: true }] } });
+  ctx.log = { info() {}, warn() {} };
+  ensureSkeleton(ctx.vault);
+  fs.writeFileSync(atticPath(ctx.vault, 'teach', 'queue.json'), '[]');
+  const r = await pushTeachQueue(ctx, T0);
+  await s.close();
+  assert.equal(r[0].ok, false);
+});
+
+test('a re-issue whose POST failed after the app stored it: the retry reuses that id and an answer on it counts', async () => {
+  const ctx = testCtx({ env: { T: 'tok' } });
+  const c = createProposal(ctx.vault, teachP('C'), T0).proposal;
+  const s = await mockApp({ rejectHold: true });
+  await api.publish(ctx, cfgFor(s), [getProposal(ctx.vault, c.id)], { now: T0 });
+  await s.close();
+  const day6 = new Date(T0.getTime() + 6 * DAY);
+  const down = await mockApp({ failPost: true });
+  await assert.rejects(() => api.publish(ctx, cfgFor(down), [getProposal(ctx.vault, c.id)], { now: day6 }));
+  await down.close();
+  assert.equal(down.log[0].body.changeId, `${c.id}-r1`);
+  // the app kept -r1 and the owner answered it before our retry
+  const app = await mockApp({ answers: () => [{ changeId: `${c.id}-r1`, kind: 'knowledge', approved: true, answeredAt: new Date(day6.getTime() + 3600000).toISOString() }] });
+  const r = await api.pull({ ...ctx, config: {} }, cfgFor(app));
+  await app.close();
+  assert.deepEqual(r.changed, [c.id]);
+  assert.equal(getProposal(ctx.vault, c.id).status, 'approved');
+  // a retry (not answered yet) sends the same id again, not -r2
+  const ctx2 = testCtx({ env: { T: 'tok' } });
+  const c2 = createProposal(ctx2.vault, teachP('C2'), T0).proposal;
+  const s2 = await mockApp({ rejectHold: true });
+  await api.publish(ctx2, cfgFor(s2), [getProposal(ctx2.vault, c2.id)], { now: T0 });
+  const d2 = await mockApp({ failPost: true });
+  await assert.rejects(() => api.publish(ctx2, cfgFor(d2), [getProposal(ctx2.vault, c2.id)], { now: day6 }));
+  await d2.close();
+  await api.publish(ctx2, cfgFor(s2), [getProposal(ctx2.vault, c2.id)], { now: new Date(day6.getTime() + 3600000) });
+  await s2.close();
+  assert.equal(s2.log.filter((e) => e.method === 'POST').at(-1).body.changeId, `${c2.id}-r1`);
+  assert.equal(getProposal(ctx2.vault, c2.id).external['decision-api'].changeId, `${c2.id}-r1`);
+});
+
+test('an answer dated before its copy existed does not count; every earlier copy is kept', async () => {
+  const ctx = testCtx({ env: { T: 'tok' } });
+  const c = createProposal(ctx.vault, teachP('C'), T0).proposal;
+  const s = await mockApp({ rejectHold: true });
+  for (let i = 0; i <= 130; i++) await api.publish(ctx, cfgFor(s), [getProposal(ctx.vault, c.id)], { now: new Date(T0.getTime() + i * 6 * DAY) });
+  await s.close();
+  assert.equal(getProposal(ctx.vault, c.id).external['decision-api'].previous.length, 130);
+  // -r1 was first sent on day 6: an answer dated day 2 on it is not real
+  const app = await mockApp({ answers: () => [{ changeId: `${c.id}-r1`, kind: 'knowledge', approved: true, answeredAt: new Date(T0.getTime() + 2 * DAY).toISOString() }] });
+  const r = await api.pull({ ...ctx, config: {} }, cfgFor(app));
+  await app.close();
+  assert.deepEqual(r.changed, []);
+  assert.equal(getProposal(ctx.vault, c.id).status, 'pending');
+});
