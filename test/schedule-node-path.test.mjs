@@ -69,7 +69,7 @@ test('schedule install --dry-run writes no Cellar path into plists or crontab', 
     assert.doesNotMatch(j.plist, /Cellar/);
     assert.match(j.plist, new RegExp(`<string>${path.join(prefix, 'bin', 'node').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}</string>`));
   }
-  const l = await schedule(testCtx(), 'install', { dryRun: true, platform: 'linux', nodePath: cellarNode });
+  const l = await schedule(testCtx({ env: { PATH: '/nonexistent' } }), 'install', { dryRun: true, platform: 'linux', nodePath: cellarNode });
   assert.doesNotMatch(l.crontab, /Cellar/);
 });
 
