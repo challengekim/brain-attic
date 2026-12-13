@@ -488,3 +488,21 @@ test('an answer dated before its copy existed does not count; every earlier copy
   assert.deepEqual(r.changed, []);
   assert.equal(getProposal(ctx.vault, c.id).status, 'pending');
 });
+
+test('round 2: backslash links are not public; a 200 that is not {ok:true} JSON fails the push; decision POST {ok:false} is a failure', async () => {
+  const s0 = queueSnapshot([{ proposalId: 'attic-1', title: 'Private x', url: 'https://\\private/path', kind: 'vault', file: 'Private/x.md' }, { title: 'BS', url: 'https://e.test\\@x/y' }]);
+  assert.deepEqual(s0.items, []);
+  const html = await startServer((req, res) => res.end('<html>login</html>'));
+  const ctx = testCtx({ env: { T: 'tok' }, config: { notifiers: [{ type: 'decision-api', baseUrl: html.url, tokenEnv: 'T', teachQueue: true }] } });
+  ctx.log = { info() {}, warn() {} };
+  ensureSkeleton(ctx.vault);
+  fs.writeFileSync(atticPath(ctx.vault, 'teach', 'queue.json'), '[]');
+  assert.equal((await pushTeachQueue(ctx, T0))[0].ok, false);
+  await html.close();
+  const no = await startServer((req, res) => res.end('{"ok":false}'));
+  const ctx2 = testCtx({ env: { T: 'tok' } });
+  const c = createProposal(ctx2.vault, teachP('C'), T0).proposal;
+  await assert.rejects(() => api.publish(ctx2, cfgFor(no), [getProposal(ctx2.vault, c.id)], { now: T0 }));
+  await no.close();
+  assert.equal(getProposal(ctx2.vault, c.id).external['decision-api'].sentAt, undefined);
+});

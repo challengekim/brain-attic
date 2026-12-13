@@ -68,12 +68,14 @@ export async function publish(ctx, cfg, proposals, { now = new Date() } = {}) {
     const offer = reclassifyOffer(p);
     const body = { changeId, kind: kindOf(cfg), summary: summaryLines(p), payload: { ...p.payload, proposalKind: p.kind }, ...(offer ? { reclassify: offer } : {}) };
     let hold = holdsForAnswer(p);
-    try { await http(ctx, endpoint(cfg), { method: 'POST', headers, json: hold ? { ...body, holdUntilAnswered: true } : body }); }
+    // An app that answers 200 {ok:false} did not store the card.
+    const post = async (json) => { const r = await http(ctx, endpoint(cfg), { method: 'POST', headers, json }); if (r?.data?.ok === false) throw new Error('decision-api: 앱이 카드를 받지 않았습니다 (ok:false)'); };
+    try { await post(hold ? { ...body, holdUntilAnswered: true } : body); }
     catch (e) {
       // An app without the field rejects the whole body (strict schema): send the card without it.
       if (!hold || e.message !== 'HTTP 400') throw e;
       hold = false;
-      await http(ctx, endpoint(cfg), { method: 'POST', headers, json: body });
+      await post(body);
     }
     // Every earlier copy stays recognised (a card waits with no end; about 60 entries a year).
     const record = { sentAt: now.toISOString(), changeId, since, ...(copyAt !== now.toISOString() ? { copyAt } : {}), ...(holdsForAnswer(p) ? { hold } : {}),
