@@ -53,8 +53,10 @@ test('crontab block is marked and merging is idempotent and preserves other line
 });
 
 test('linux dry-run returns the crontab text', async () => {
-  const r = await schedule(testCtx(), 'install', { dryRun: true, platform: 'linux' });
+  // PATH without crontab: the test must not read the developer's real crontab.
+  const noCron = () => testCtx({ env: { PATH: '/nonexistent' } });
+  const r = await schedule(noCron(), 'install', { dryRun: true, platform: 'linux' });
   assert.match(r.crontab, /brain-attic/);
-  const u = await schedule(testCtx(), 'uninstall', { dryRun: true, platform: 'linux' });
+  const u = await schedule(noCron(), 'uninstall', { dryRun: true, platform: 'linux' });
   assert.ok(!u.crontab.includes('brain-attic'));
 });

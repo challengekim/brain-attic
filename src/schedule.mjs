@@ -131,7 +131,11 @@ export function stripBlock(existing) {
 async function readCrontab(env) {
   const r = await run('crontab', ['-l'], { env });
   if (r.code === 0) return r.stdout;
-  if (/no crontab for/i.test(r.stderr)) return '';
+  // Only the whole «no crontab» message, exit 1 and nothing on stdout counts as empty.
+  // vixie/cronie/macOS: «[crontab: ]no crontab for <user>»; BusyBox: «crontab: can't open '<user>': No such file or directory».
+  const err = String(r.stderr || '').trim();
+  const none = /^(crontab: )?no crontab for \S+$/i.test(err) || /^crontab: can't open '[^'\n]+': No such file or directory$/i.test(err);
+  if (r.code === 1 && none && !String(r.stdout || '').trim()) return '';
   throw new Error(`crontab -l 실패(코드 ${r.code}) — 기존 예약 작업을 지우지 않도록 멈춥니다: ${String(r.stderr).trim()}`);
 }
 
@@ -168,8 +172,12 @@ export async function schedule(ctx, action, { dryRun = false, platform = process
   }
   // linux / other: crontab. Same result shape as macOS: { platform, action, dryRun, jobs: [{ job, ... }], ... }.
   if (!dryRun && !which('crontab', ctx.env)) throw new Error('crontab 명령이 없습니다');
+  const hasCrontab = !!which('crontab', ctx.env);
+  if (action === 'status' && !hasCrontab) {
+    return { platform, action, dryRun, installed: null, jobs: JOBS.map((j) => ({ job: j.name, installed: null, loaded: null, when: j.label })) };
+  }
   // install --dry-run shows only the block (as before); uninstall/status read the real crontab when there is one.
-  const cur = dryRun && (action === 'install' || !which('crontab', ctx.env)) ? '' : await readCrontab(ctx.env);
+  const cur = dryRun && (action === 'install' || !hasCrontab) ? '' : await readCrontab(ctx.env);
   const block = action === 'install' ? renderCronBlock({ home, nodePath, extraEnv: configEnvFor(ctx) }) : '';
   const present = cur.includes(MARK_BEGIN);
   if (action === 'status') {
@@ -177,7 +185,9 @@ export async function schedule(ctx, action, { dryRun = false, platform = process
   }
   const next = action === 'install' ? mergeCrontab(cur, block) : stripBlock(cur);
   if (dryRun) {
-    return { platform, action, dryRun, crontab: next, jobs: JOBS.map((j) => (action === 'install' ? { job: j.name, when: j.label } : { job: j.name, wouldRemove: present })) };
+    // uninstall shows only the block it would remove: the rest of a crontab may hold other jobs' secrets.
+    const shown = action === 'install' ? next : (cur.match(new RegExp(`${MARK_BEGIN}[\\s\\S]*?${MARK_END}`, 'g')) || []).join('\n');
+    return { platform, action, dryRun, crontab: shown, jobs: JOBS.map((j) => (action === 'install' ? { job: j.name, when: j.label } : { job: j.name, wouldRemove: present })) };
   }
   ensureDir(path.join(home, '.local/state/brain-attic'));
   const r = await run('crontab', ['-'], { input: next, env: ctx.env });

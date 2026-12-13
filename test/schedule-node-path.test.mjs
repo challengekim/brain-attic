@@ -98,6 +98,10 @@ if [ "$1" = "-l" ]; then
   case '${mode}' in
     fail) echo "crontab: permission denied" >&2; exit 2;;
     none) echo "crontab: no crontab for u" >&2; exit 1;;
+    nonebare) echo "no crontab for u" >&2; exit 1;;
+    busybox) echo "crontab: can't open 'u': No such file or directory" >&2; exit 1;;
+    mixed) cat "$D/tab"; printf 'no crontab for u\nread error\n' >&2; exit 2;;
+    partial) cat "$D/tab"; echo "crontab: no crontab for u" >&2; exit 1;;
     *) cat "$D/tab"; exit 0;;
   esac
 fi
@@ -133,10 +137,31 @@ test('linux install keeps other cron lines', async () => {
   assert.match(f.tab(), /brain-attic/);
 });
 
-test('linux uninstall --dry-run reads the installed crontab', async () => {
-  const f = fakeCrontab('ok', '0 1 * * * backup.sh\n');
+test('linux «no crontab» is empty only for an exact message, exit 1 and no stdout', async () => {
+  for (const mode of ['nonebare', 'busybox']) {
+    const f = fakeCrontab(mode);
+    assert.equal((await schedule(f.ctx, 'install', linux)).installed, true, mode);
+  }
+  for (const mode of ['mixed', 'partial']) {
+    const f = fakeCrontab(mode, '0 1 * * * backup.sh\n');
+    await assert.rejects(schedule(f.ctx, 'install', linux), /crontab/, mode);
+    await assert.rejects(schedule(f.ctx, 'uninstall', linux), /crontab/, mode);
+    assert.equal(f.wrote(), false, mode);
+  }
+});
+
+test('linux uninstall --dry-run reads the installed crontab and shows only the attic block', async () => {
+  const f = fakeCrontab('ok', 'SECRET=hunter2\n0 1 * * * backup.sh\n');
   await schedule(f.ctx, 'install', linux);
   const r = await schedule(f.ctx, 'uninstall', { ...linux, dryRun: true });
   assert.ok(r.jobs.every((j) => j.wouldRemove === true));
-  assert.equal(r.crontab, '0 1 * * * backup.sh\n');
+  assert.match(r.crontab, /^# >>> brain-attic >>>[\s\S]*# <<< brain-attic <<<$/);
+  assert.doesNotMatch(r.crontab, /hunter2|backup\.sh/);
+});
+
+test('linux status --dry-run without a crontab command reports unknown, not «not installed»', async () => {
+  const ctx = testCtx({ env: { PATH: '/nonexistent' } });
+  const r = await schedule(ctx, 'status', { dryRun: true, platform: 'linux' });
+  assert.equal(r.installed, null);
+  assert.ok(r.jobs.every((j) => j.installed === null));
 });
