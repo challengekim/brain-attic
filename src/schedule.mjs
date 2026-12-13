@@ -114,14 +114,28 @@ export function renderCronBlock({ home, nodePath = process.execPath, binPath = B
   lines.push(MARK_END);
   return lines.join('\n');
 }
+/**
+ * Split a crontab into the lines outside brain-attic blocks and the blocks themselves. A marker counts only
+ * as a whole line (a comment that merely mentions it is an ordinary line). An unterminated block throws:
+ * we cannot tell where it ends, so neither removing nor previewing it is safe.
+ */
+export function splitCronBlocks(existing) {
+  const kept = []; const blocks = []; let cur = null;
+  for (const line of existing.split('\n')) {
+    if (cur) { cur.push(line); if (line === MARK_END) { blocks.push(cur.join('\n')); cur = null; } }
+    else if (line === MARK_BEGIN) cur = [line];
+    else kept.push(line);
+  }
+  if (cur) throw new Error('crontab 의 brain-attic 블록에 끝 표시가 없습니다 — crontab -e 로 직접 고친 뒤 다시 실행하세요');
+  return { kept: kept.join('\n'), blocks };
+}
 /** Replace (or append) the marked block; everything else is untouched. */
 export function mergeCrontab(existing, block) {
   const stripped = stripBlock(existing);
   return (stripped ? stripped.replace(/\n*$/, '\n') : '') + (block ? block + '\n' : '');
 }
 export function stripBlock(existing) {
-  const re = new RegExp(`${MARK_BEGIN}[\\s\\S]*?${MARK_END}\\n?`, 'g');
-  return existing.replace(re, '');
+  return splitCronBlocks(existing).kept;
 }
 
 /**
@@ -134,8 +148,9 @@ async function readCrontab(env) {
   // Only the whole «no crontab» message, exit 1 and nothing on stdout counts as empty.
   // vixie/cronie/macOS: «[crontab: ]no crontab for <user>»; BusyBox: «crontab: can't open '<user>': No such file or directory».
   const err = String(r.stderr || '').trim();
-  const none = /^(crontab: )?no crontab for \S+$/i.test(err) || /^crontab: can't open '[^'\n]+': No such file or directory$/i.test(err);
-  if (r.code === 1 && none && !String(r.stdout || '').trim()) return '';
+  const user = "[A-Za-z0-9._-]+";
+  const none = new RegExp(`^(crontab: )?no crontab for ${user}$`, 'i').test(err) || new RegExp(`^crontab: can't open '${user}': No such file or directory$`, 'i').test(err);
+  if (r.code === 1 && none && (r.stdout ?? '') === '') return '';
   throw new Error(`crontab -l 실패(코드 ${r.code}) — 기존 예약 작업을 지우지 않도록 멈춥니다: ${String(r.stderr).trim()}`);
 }
 
@@ -179,14 +194,15 @@ export async function schedule(ctx, action, { dryRun = false, platform = process
   // install --dry-run shows only the block (as before); uninstall/status read the real crontab when there is one.
   const cur = dryRun && (action === 'install' || !hasCrontab) ? '' : await readCrontab(ctx.env);
   const block = action === 'install' ? renderCronBlock({ home, nodePath, extraEnv: configEnvFor(ctx) }) : '';
-  const present = cur.includes(MARK_BEGIN);
+  const { blocks } = splitCronBlocks(cur);
+  const present = blocks.length > 0;
   if (action === 'status') {
     return { platform, action, dryRun, installed: present, jobs: JOBS.map((j) => ({ job: j.name, installed: present, loaded: null, when: j.label })) };
   }
   const next = action === 'install' ? mergeCrontab(cur, block) : stripBlock(cur);
   if (dryRun) {
     // uninstall shows only the block it would remove: the rest of a crontab may hold other jobs' secrets.
-    const shown = action === 'install' ? next : (cur.match(new RegExp(`${MARK_BEGIN}[\\s\\S]*?${MARK_END}`, 'g')) || []).join('\n');
+    const shown = action === 'install' ? next : blocks.join('\n');
     return { platform, action, dryRun, crontab: shown, jobs: JOBS.map((j) => (action === 'install' ? { job: j.name, when: j.label } : { job: j.name, wouldRemove: present })) };
   }
   ensureDir(path.join(home, '.local/state/brain-attic'));

@@ -102,6 +102,8 @@ if [ "$1" = "-l" ]; then
     busybox) echo "crontab: can't open 'u': No such file or directory" >&2; exit 1;;
     mixed) cat "$D/tab"; printf 'no crontab for u\nread error\n' >&2; exit 2;;
     partial) cat "$D/tab"; echo "crontab: no crontab for u" >&2; exit 1;;
+    blankout) printf '\n  \n'; echo "crontab: no crontab for u" >&2; exit 1;;
+    bbpath) echo "crontab: can't open '/tmp/file': No such file or directory" >&2; exit 1;;
     *) cat "$D/tab"; exit 0;;
   esac
 fi
@@ -142,7 +144,7 @@ test('linux «no crontab» is empty only for an exact message, exit 1 and no std
     const f = fakeCrontab(mode);
     assert.equal((await schedule(f.ctx, 'install', linux)).installed, true, mode);
   }
-  for (const mode of ['mixed', 'partial']) {
+  for (const mode of ['mixed', 'partial', 'blankout', 'bbpath']) {
     const f = fakeCrontab(mode, '0 1 * * * backup.sh\n');
     await assert.rejects(schedule(f.ctx, 'install', linux), /crontab/, mode);
     await assert.rejects(schedule(f.ctx, 'uninstall', linux), /crontab/, mode);
@@ -164,4 +166,22 @@ test('linux status --dry-run without a crontab command reports unknown, not «no
   const r = await schedule(ctx, 'status', { dryRun: true, platform: 'linux' });
   assert.equal(r.installed, null);
   assert.ok(r.jobs.every((j) => j.installed === null));
+});
+
+test('crontab markers count only as whole lines; preview and removal agree', async () => {
+  const f = fakeCrontab('ok', '# note: # >>> brain-attic >>> is our marker\nSECRET=foo\n0 1 * * * backup.sh\n');
+  await schedule(f.ctx, 'install', linux);
+  const r = await schedule(f.ctx, 'uninstall', { ...linux, dryRun: true });
+  assert.doesNotMatch(r.crontab, /SECRET|backup/);
+  assert.match(r.crontab, /^# >>> brain-attic >>>\n/);
+  await schedule(f.ctx, 'uninstall', linux);
+  assert.equal(f.tab(), '# note: # >>> brain-attic >>> is our marker\nSECRET=foo\n0 1 * * * backup.sh\n');
+});
+
+test('an unterminated brain-attic block stops install/uninstall instead of guessing', async () => {
+  const f = fakeCrontab('ok', '# >>> brain-attic >>>\n20 * * * * x\nSECRET=foo\n');
+  await assert.rejects(schedule(f.ctx, 'install', linux), /블록/);
+  await assert.rejects(schedule(f.ctx, 'uninstall', { ...linux, dryRun: true }), /블록/);
+  await assert.rejects(schedule(f.ctx, 'uninstall', linux), /블록/);
+  assert.equal(f.wrote(), false);
 });
