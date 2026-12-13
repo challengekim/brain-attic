@@ -34,6 +34,32 @@ export function cronQuote(s) {
 }
 export const labelOf = (job) => `com.brain-attic.${job.name}`;
 
+// Homebrew keeps each version in <prefix>/Cellar/<formula>/<version>/; `brew upgrade` deletes the old one.
+const CELLAR_RE = /(?:^|\/)Cellar\/([^/]+)\/[^/]+\/bin\/node$/;
+const isCellar = (p) => /(?:^|\/)Cellar\//.test(String(p));
+function refuseCellar(nodePath) {
+  if (isCellar(nodePath)) throw new Error(`Homebrew Cellar 경로는 버전이 박혀 brew upgrade 뒤 사라집니다: ${nodePath} — /opt/homebrew/bin/node 같은 고정 경로를 쓰세요`);
+}
+
+/**
+ * The node path to write into launchd/cron. A Cellar path is replaced by a stable link that points at the
+ * same binary today: <prefix>/bin/node, then <prefix>/opt/<formula>/bin/node, then a `node` on PATH.
+ * If none does, refuse instead of pinning a version that disappears on upgrade.
+ */
+export function stableNodePath(execPath = process.execPath, { env = process.env } = {}) {
+  if (!isCellar(execPath)) return execPath;
+  const real = (p) => { try { return fs.realpathSync(p); } catch { return null; } };
+  const target = real(execPath);
+  const m = execPath.match(CELLAR_RE);
+  const prefix = execPath.slice(0, execPath.lastIndexOf('/Cellar/'));
+  const candidates = [path.join(prefix, 'bin', 'node')];
+  if (m) candidates.push(path.join(prefix, 'opt', m[1], 'bin', 'node'));
+  const onPath = which('node', env);
+  if (onPath) candidates.push(onPath);
+  for (const c of candidates) if (!isCellar(c) && target && real(c) === target) return c;
+  throw new Error(`node 가 Homebrew Cellar 경로(${execPath})에서 실행됐고, 같은 node 를 가리키는 고정 경로(${candidates.join(', ')})를 찾지 못했습니다`);
+}
+
 function envPath(home, nodePath) {
   return [path.dirname(nodePath), '/opt/homebrew/bin', '/usr/local/bin', path.join(home, '.local/bin'), '/usr/bin', '/bin'].filter((v, i, a) => a.indexOf(v) === i).join(':');
 }
@@ -47,6 +73,7 @@ export function configEnvFor(ctx) {
 }
 
 export function renderPlist(job, { home, nodePath = process.execPath, binPath = BIN, extraEnv = {} } = {}) {
+  refuseCellar(nodePath);
   const logDir = path.join(home, 'Library/Logs/brain-attic');
   const when = Object.entries(job.when).map(([k, v]) => `    <key>${k}</key><integer>${v}</integer>`).join('\n');
   return `<?xml version="1.0" encoding="UTF-8"?>
@@ -78,6 +105,7 @@ ${when}
 }
 
 export function renderCronBlock({ home, nodePath = process.execPath, binPath = BIN, extraEnv = {} } = {}) {
+  refuseCellar(nodePath);
   const logDir = path.join(home, '.local/state/brain-attic');
   const pathVal = envPath(home, nodePath);
   if (/[\r\n\0]/.test(pathVal)) throw new Error('crontab 에 넣을 수 없는 줄바꿈/NUL 이 경로에 있습니다');
@@ -98,16 +126,17 @@ export function stripBlock(existing) {
   return existing.replace(re, '');
 }
 
-export async function schedule(ctx, action, { dryRun = false, platform = process.platform } = {}) {
+export async function schedule(ctx, action, { dryRun = false, platform = process.platform, nodePath: execPath = process.execPath } = {}) {
   const home = ctx.home || homeDir(ctx.env);
   const out = [];
+  const nodePath = action === 'install' ? stableNodePath(execPath, { env: ctx.env || process.env }) : execPath;
   if (platform === 'darwin') {
     const dir = path.join(home, 'Library/LaunchAgents');
     const uid = process.getuid ? process.getuid() : 501;
     for (const job of JOBS) {
       const file = path.join(dir, `${labelOf(job)}.plist`);
       if (action === 'install') {
-        const plist = renderPlist(job, { home, extraEnv: configEnvFor(ctx) });
+        const plist = renderPlist(job, { home, nodePath, extraEnv: configEnvFor(ctx) });
         if (dryRun) { out.push({ job: job.name, file, plist }); continue; }
         ensureDir(dir); ensureDir(path.join(home, 'Library/Logs/brain-attic'));
         fs.writeFileSync(file, plist);
@@ -131,7 +160,7 @@ export async function schedule(ctx, action, { dryRun = false, platform = process
   // linux / other: crontab. Same result shape as macOS: { platform, action, dryRun, jobs: [{ job, ... }], ... }.
   if (!dryRun && !which('crontab', ctx.env)) throw new Error('crontab 명령이 없습니다');
   const cur = dryRun && action !== 'status' ? '' : (await run('crontab', ['-l'], { env: ctx.env })).stdout;
-  const block = renderCronBlock({ home, extraEnv: configEnvFor(ctx) });
+  const block = action === 'install' ? renderCronBlock({ home, nodePath, extraEnv: configEnvFor(ctx) }) : '';
   const present = cur.includes(MARK_BEGIN);
   if (action === 'status') {
     return { platform, action, dryRun, installed: present, jobs: JOBS.map((j) => ({ job: j.name, installed: present, loaded: null, when: j.label })) };
