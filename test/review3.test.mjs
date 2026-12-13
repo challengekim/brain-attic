@@ -309,7 +309,7 @@ test('[8] plist and cron carry XDG_CONFIG_HOME and the config path (quoted)', as
   assert.match(cron, /XDG_CONFIG_HOME='\/custom & xdg\/cfg' BRAIN_ATTIC_CONFIG='\/custom & xdg\/cfg\/it'\\''s\/config\.json' '\/n\/node'/);
   const dm = await schedule(ctx, 'install', { dryRun: true, platform: 'darwin' });
   assert.ok(dm.jobs.every((j) => j.plist.includes('<key>BRAIN_ATTIC_CONFIG</key>') && j.plist.includes('<key>XDG_CONFIG_HOME</key>')));
-  const lx = await schedule(ctx, 'install', { dryRun: true, platform: 'linux' });
+  const lx = await schedule({ ...ctx, env: { ...ctx.env, PATH: '/nonexistent' } }, 'install', { dryRun: true, platform: 'linux' }); // never read the real crontab
   assert.equal((lx.crontab.match(/BRAIN_ATTIC_CONFIG=/g) || []).length, JOBS.length);
 });
 

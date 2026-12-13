@@ -1,5 +1,11 @@
 # 릴리즈노트 — brain-attic
 
+## 2026-12-13 — 예약 실행이 node 업그레이드 뒤에도 돌아감
+- `attic schedule install` 이 이제 node 를 `/opt/homebrew/bin/node` 같은 고정 경로로 적습니다. 지금까지는 `/opt/homebrew/Cellar/node/26.15.0/bin/node` 처럼 버전이 박힌 경로를 적었습니다. 그래서 `brew upgrade node` 뒤에는 그 경로가 사라져 매일·매시 작업이 멈출 수 있었습니다.
+- 고정 경로는 `<Homebrew>/bin/node`, `<Homebrew>/opt/<formula>/bin/node`, PATH 의 `node` 순서로 찾습니다. 지금 쓰는 node 와 같은 파일을 가리키는 것만 씁니다. 하나도 없으면 설치를 멈추고 이유를 알려 줍니다.
+- 이미 설치한 맥은 `attic schedule install` 을 한 번 더 실행하면 새 경로로 바뀝니다. 작업 목록과 시간은 그대로입니다.
+- 리눅스에서 `crontab -l` 이 «crontab 없음» 이 아닌 이유로 실패하면 이제 설치·제거를 멈춥니다. 전에는 읽지 못한 crontab 을 빈 것으로 보고 덮어써 다른 예약 작업이 지워질 수 있었습니다. `attic schedule uninstall --dry-run` 은 실제 crontab 을 읽어 지워질 brain-attic 블록만 보여 줍니다(다른 작업 줄은 보여 주지 않습니다). crontab 명령이 없으면 `status --dry-run` 은 «설치 안 됨» 대신 «모름»(null)으로 답합니다. brain-attic 블록의 끝 표시가 없으면 어디까지 지울지 모르므로 멈추고 `crontab -e` 로 고치라고 알립니다.
+
 ## 2026-11-18 — 저장 메모를 누가 썼는지 가려서 분류함
 - 노트에 붙은 «내 상황에서의 쓸모» 메모(`my_relevance`)를 이제 누가 썼는지 구분합니다. 지금까지는 모두 내가 직접 적은 판단으로 보고 가장 무겁게 따랐습니다. 그런데 save 스킬은 이 줄을 AI 에게 쓰게 합니다. 10월 W44 에는 «해 볼 것» 20건 가운데 16건이 이런 노트에서 나왔습니다.
 - 표시가 없는 메모는 AI 가 붙인 추정으로 봅니다. 모델은 이 메모를 어느 프로젝트와 닿는지 찾는 단서로만 쓰고 제목·요약과 맞는지 먼저 확인합니다. 이 메모만으로 «해 볼 것» 을 만들지 않습니다.

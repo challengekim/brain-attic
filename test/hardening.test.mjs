@@ -326,7 +326,7 @@ test('[10] linux install/status/uninstall (really run against a fake crontab) al
 });
 
 test('[10] linux dry-run keeps the crontab text and also has jobs; darwin install/uninstall/status share the shape', async () => {
-  const d = await schedule(testCtx(), 'install', { dryRun: true, platform: 'linux' });
+  const d = await schedule(testCtx({ env: { PATH: '/nonexistent' } }), 'install', { dryRun: true, platform: 'linux' }); // never read the real crontab
   assert.equal(d.jobs.length, JOBS.length);
   assert.match(renderScheduleResult(d), /brain-attic/);
   const lc = fakeLaunchctl();
