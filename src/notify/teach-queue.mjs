@@ -18,9 +18,10 @@ const endpoint = (cfg) => `${String(cfg.baseUrl).replace(/\/+$/, '')}/api/readin
 // An http(s) link with a real host right after «//» that parses as a URL; anything else is not a public link.
 const publicLink = (u) => {
   const t = typeof u === 'string' ? u.trim() : '';
-  // No backslash or control/space anywhere: URL parsers turn «\» into «/», which would move the host.
-  if (!t || t.length > 2000 || /[\\\s\u0000-\u001f]/.test(t) || !/^https?:\/\/[^/?#@]+/i.test(t)) return '';
-  try { const x = new URL(t); return x.hostname ? t : ''; } catch { return ''; }
+  // No backslash, space or control character (C0, DEL, C1) anywhere: URL parsers turn «\» into «/», which would move
+  // the host. The part after «//» up to the first / ? # is the host alone: no «@» (no user name or password).
+  if (!t || t.length > 2000 || /[\\\s\u0000-\u001f\u007f-\u009f]/.test(t) || !/^https?:\/\/[^/?#@]+(?:[/?#]|$)/i.test(t)) return '';
+  try { const x = new URL(t); return x.hostname && !x.username && !x.password ? t : ''; } catch { return ''; }
 };
 const str = (v, max) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : null);
 const folderOf = (f) => String(f).trim().replace(/\/*$/, '/');
@@ -72,7 +73,7 @@ export async function pushTeachQueue(ctx, now = new Date()) {
       // 200 {ok, data:{changed, count, rejected, stale?}}: rejected = items the app dropped as unusable (the rest are
       // stored); stale = the app already holds a newer snapshot (a late retry) — neither is a failure.
       // Only a JSON {ok:true} is a success: {ok:false}, an HTML login page or anything else with 200 is not.
-      if (res?.data?.ok !== true) throw new Error(`앱이 받지 않았습니다: ${String(res?.data?.error || (res?.data ? 'ok 가 true 가 아님' : 'JSON 이 아닌 응답')).slice(0, 200)}`);
+      if (res?.status !== 200 || res?.data?.ok !== true) throw new Error(`앱이 받지 않았습니다: ${String(res?.data?.error || (res?.data ? 'ok 가 true 가 아님' : 'JSON 이 아닌 응답')).slice(0, 200)}`);
       const d = res?.data?.data || {};
       const rejected = Number.isInteger(d.rejected) && d.rejected > 0 ? d.rejected : 0;
       if (rejected) ctx.log?.warn?.(`설명하기 대기열: 앱이 ${rejected}건을 받지 않았습니다 (${cfg.type})`);

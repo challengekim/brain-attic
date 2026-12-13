@@ -506,3 +506,22 @@ test('round 2: backslash links are not public; a 200 that is not {ok:true} JSON 
   await no.close();
   assert.equal(getProposal(ctx2.vault, c.id).external['decision-api'].sentAt, undefined);
 });
+
+test('round 3: links with credentials or DEL/C1 characters are not public; push needs exactly 200 {ok:true}; decision POST refuses HTML', async () => {
+  for (const u of ['https://user:password@host.test/path', 'https://user@host.test/', 'https://host.test/a\u007f', 'https://host.test/\u0085x']) {
+    assert.deepEqual(queueSnapshot([{ title: 'T', url: u }]).items, [], JSON.stringify(u));
+  }
+  const accepted = await startServer((req, res) => { res.statusCode = 202; res.end('{"ok":true}'); });
+  const ctx = testCtx({ env: { T: 'tok' }, config: { notifiers: [{ type: 'decision-api', baseUrl: accepted.url, tokenEnv: 'T', teachQueue: true }] } });
+  ctx.log = { info() {}, warn() {} };
+  ensureSkeleton(ctx.vault);
+  fs.writeFileSync(atticPath(ctx.vault, 'teach', 'queue.json'), '[]');
+  assert.equal((await pushTeachQueue(ctx, T0))[0].ok, false);
+  await accepted.close();
+  const html = await startServer((req, res) => res.end('<html>sign in</html>'));
+  const ctx2 = testCtx({ env: { T: 'tok' } });
+  const c = createProposal(ctx2.vault, teachP('C'), T0).proposal;
+  await assert.rejects(() => api.publish(ctx2, cfgFor(html), [getProposal(ctx2.vault, c.id)], { now: T0 }));
+  await html.close();
+  assert.equal(getProposal(ctx2.vault, c.id).external['decision-api'].sentAt, undefined);
+});

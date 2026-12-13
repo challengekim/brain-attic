@@ -69,7 +69,12 @@ export async function publish(ctx, cfg, proposals, { now = new Date() } = {}) {
     const body = { changeId, kind: kindOf(cfg), summary: summaryLines(p), payload: { ...p.payload, proposalKind: p.kind }, ...(offer ? { reclassify: offer } : {}) };
     let hold = holdsForAnswer(p);
     // An app that answers 200 {ok:false} did not store the card.
-    const post = async (json) => { const r = await http(ctx, endpoint(cfg), { method: 'POST', headers, json }); if (r?.data?.ok === false) throw new Error('decision-api: 앱이 카드를 받지 않았습니다 (ok:false)'); };
+    // A non-JSON 200 (e.g. a login page in front of the app) did not store it either.
+    const post = async (json) => {
+      const r = await http(ctx, endpoint(cfg), { method: 'POST', headers, json });
+      if (r?.data?.ok === false) throw new Error('decision-api: 앱이 카드를 받지 않았습니다 (ok:false)');
+      if (r?.text?.trim() && r.data === null) throw new Error('decision-api: 앱 응답이 JSON 이 아닙니다');
+    };
     try { await post(hold ? { ...body, holdUntilAnswered: true } : body); }
     catch (e) {
       // An app without the field rejects the whole body (strict schema): send the card without it.
