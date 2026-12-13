@@ -175,3 +175,13 @@ test('round 3: the path check runs on the whole text before cutting to 300; only
   assert.equal(safeTitle('https://e.test/a/b/c 글', { id: 'x' }), 'https://e.test/a/b/c 글');
   assert.equal(safeTitle('t'.repeat(400), { id: 'x' }).length, 300);
 });
+
+test('round 4: a long title/summary with a path near the end never reaches the snapshot', async () => {
+  const ctx = testCtx();
+  ensureSkeleton(ctx.vault);
+  promptCard(ctx, 'b'.repeat(290) + ' Private/Secret.md', { op: 'note_auto', title: 'a'.repeat(290) + ' Private/Secret.md' });
+  promptCard(ctx, 'c'.repeat(290) + ' Private/Other.md', { op: 'adjust_criteria', z: 1 });
+  await apply(ctx, { now: T0 });
+  const text = JSON.stringify(approvedSnapshot(listUnexecuted(ctx.vault)));
+  assert.ok(!text.includes('Private'), text.slice(0, 200));
+});

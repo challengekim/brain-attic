@@ -70,7 +70,8 @@ export function listUnexecuted(vault) {
     .filter((p) => p && typeof p === 'object' && p.status === 'approved' && typeof p.id === 'string' && !p.executed && hasPrompt(vault, p) && !p.todo)
     .map((p) => ({
       id: p.id,
-      title: safeTitle(oneLine(p.payload?.title, 300) || oneLine(p.summary?.[0], 300), { file: p.payload?.file, id: p.id }),
+      // Uncut: safeTitle judges the whole text, then cuts.
+      title: safeTitle(oneLine(p.payload?.title, Infinity) || oneLine(p.summary?.[0], Infinity), { file: p.payload?.file, id: p.id }),
       project: projectOf(p.payload?.project),
       approvedAt: Number.isFinite(Date.parse(p.decidedAt)) ? new Date(p.decidedAt).toISOString() : null,
       nextAction: nextActionOf(p),
@@ -84,7 +85,7 @@ export function listUnexecuted(vault) {
 export function approvedSnapshot(list) {
   return (Array.isArray(list) ? list : []).slice(0, 500).map((x) => ({
     proposalId: String(x.id).slice(0, 80),
-    title: oneLine(x.title, 300) || String(x.id),
+    title: safeTitle(x.title, { id: String(x.id).slice(0, 80) }), // checked again here: this is what leaves the machine
     project: projectOf(x.project),
     approvedAt: x.approvedAt || null,
     nextAction: oneLine(x.nextAction, 300) || null,
