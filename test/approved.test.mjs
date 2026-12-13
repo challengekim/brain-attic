@@ -166,3 +166,12 @@ test('round 2: a title that looks like it holds a path is replaced whole; a miss
   fs.rmSync(atticPath(ctx.vault, 'proposals'), { recursive: true, force: true });
   assert.throws(() => listUnexecuted(ctx.vault), /제안 폴더/);
 });
+
+test('round 3: the path check runs on the whole text before cutting to 300; only http(s) URLs are exempt', () => {
+  const long = 'a'.repeat(285) + ' Private/Secret.md';
+  assert.equal(safeTitle(long, { id: 'attic-1' }), '제안 attic-1');
+  assert.equal(safeTitle('file:///Users/test/Vault/Private/Secret', { id: 'attic-1' }), '제안 attic-1');
+  assert.equal(safeTitle('obsidian://open?vault=V&file=Private/a/b', { id: 'attic-1' }), '제안 attic-1');
+  assert.equal(safeTitle('https://e.test/a/b/c 글', { id: 'x' }), 'https://e.test/a/b/c 글');
+  assert.equal(safeTitle('t'.repeat(400), { id: 'x' }).length, 300);
+});

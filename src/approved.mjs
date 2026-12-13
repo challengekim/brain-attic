@@ -27,10 +27,11 @@ const hasPrompt = (vault, p) => {
  * proposal's note name when it has a vault file, else by «제안 <id>».
  */
 export function safeTitle(text, { file, id } = {}) {
-  const t = oneLine(text, 300);
+  // Judged on the whole text, before it is cut to 300 (a cut could drop the «.md» that gives a path away).
+  const t = oneLine(text, Infinity);
   const pathLike = /\.md\b/i.test(t) || /\\/.test(t) || /(^|[\s"'(\[<])[~/]/.test(t)
-    || t.split(/\s+/).some((tok) => !/^[a-z][a-z0-9+.-]*:\/\//i.test(tok) && (tok.match(/\//g) || []).length >= 2);
-  if (t && !pathLike) return t;
+    || t.split(/\s+/).some((tok) => !/^https?:\/\//i.test(tok) && (tok.match(/\//g) || []).length >= 2);
+  if (t && !pathLike) return t.slice(0, 300);
   const name = typeof file === 'string' && file ? path.posix.basename(file).replace(/\.md$/i, '') : '';
   return oneLine(name, 300) && !/[\\/]/.test(name) ? oneLine(name, 300) : `제안 ${id}`;
 }
