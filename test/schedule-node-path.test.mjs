@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { testCtx } from './helpers.mjs';
-import { JOBS, renderPlist, renderCronBlock, schedule, stableNodePath } from '../src/schedule.mjs';
+import { JOBS, renderPlist, renderCronBlock, schedule, stableNodePath, stripBlock } from '../src/schedule.mjs';
 
 /** A fake Homebrew prefix: Cellar/node/<ver>/bin/node, plus the links brew makes when asked. */
 function fakeBrew({ binLink = true, optLink = true, formula = 'node' } = {}) {
@@ -184,4 +184,18 @@ test('an unterminated brain-attic block stops install/uninstall instead of guess
   await assert.rejects(schedule(f.ctx, 'uninstall', { ...linux, dryRun: true }), /블록/);
   await assert.rejects(schedule(f.ctx, 'uninstall', linux), /블록/);
   assert.equal(f.wrote(), false);
+});
+
+test('a start marker inside an open block throws instead of swallowing user lines', async () => {
+  const tab = '# >>> brain-attic >>>\n20 * * * * x\n0 1 * * * backup.sh\nTOKEN=demo\n# >>> brain-attic >>>\n20 * * * * y\n# <<< brain-attic <<<\n';
+  const f = fakeCrontab('ok', tab);
+  for (const [a, o] of [['install', linux], ['install', { ...linux, dryRun: true }], ['uninstall', linux], ['uninstall', { ...linux, dryRun: true }], ['status', linux]]) {
+    await assert.rejects(schedule(f.ctx, a, o), /블록/, `${a} ${o.dryRun ? 'dry' : ''}`);
+  }
+  assert.equal(f.wrote(), false);
+  assert.equal(f.tab(), tab);
+});
+
+test('stripBlock keeps the newline of the line before a final block without a trailing newline', () => {
+  assert.equal(stripBlock('0 1 * * * a\n# >>> brain-attic >>>\n20 * * * * x\n# <<< brain-attic <<<'), '0 1 * * * a\n');
 });

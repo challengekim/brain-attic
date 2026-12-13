@@ -120,13 +120,20 @@ export function renderCronBlock({ home, nodePath = process.execPath, binPath = B
  * we cannot tell where it ends, so neither removing nor previewing it is safe.
  */
 export function splitCronBlocks(existing) {
-  const kept = []; const blocks = []; let cur = null;
+  const broken = () => new Error('crontab 의 brain-attic 블록에 끝 표시가 없습니다 — crontab -e 로 직접 고친 뒤 다시 실행하세요');
+  const kept = []; const blocks = []; let cur = null; let endedInBlock = false;
   for (const line of existing.split('\n')) {
-    if (cur) { cur.push(line); if (line === MARK_END) { blocks.push(cur.join('\n')); cur = null; } }
-    else if (line === MARK_BEGIN) cur = [line];
+    endedInBlock = false;
+    if (cur) {
+      if (line === MARK_BEGIN) throw broken(); // a new start before the end: the first block never ended
+      cur.push(line);
+      if (line === MARK_END) { blocks.push(cur.join('\n')); cur = null; endedInBlock = true; }
+    } else if (line === MARK_BEGIN) cur = [line];
     else kept.push(line);
   }
-  if (cur) throw new Error('crontab 의 brain-attic 블록에 끝 표시가 없습니다 — crontab -e 로 직접 고친 뒤 다시 실행하세요');
+  if (cur) throw broken();
+  // A final block with no trailing newline: keep the newline that ended the line before it.
+  if (endedInBlock && kept.length) kept.push('');
   return { kept: kept.join('\n'), blocks };
 }
 /** Replace (or append) the marked block; everything else is untouched. */
@@ -191,8 +198,8 @@ export async function schedule(ctx, action, { dryRun = false, platform = process
   if (action === 'status' && !hasCrontab) {
     return { platform, action, dryRun, installed: null, jobs: JOBS.map((j) => ({ job: j.name, installed: null, loaded: null, when: j.label })) };
   }
-  // install --dry-run shows only the block (as before); uninstall/status read the real crontab when there is one.
-  const cur = dryRun && (action === 'install' || !hasCrontab) ? '' : await readCrontab(ctx.env);
+  // Dry runs read the real crontab too (when there is one) so they fail the same way a real run would.
+  const cur = dryRun && !hasCrontab ? '' : await readCrontab(ctx.env);
   const block = action === 'install' ? renderCronBlock({ home, nodePath, extraEnv: configEnvFor(ctx) }) : '';
   const { blocks } = splitCronBlocks(cur);
   const present = blocks.length > 0;
@@ -202,7 +209,8 @@ export async function schedule(ctx, action, { dryRun = false, platform = process
   const next = action === 'install' ? mergeCrontab(cur, block) : stripBlock(cur);
   if (dryRun) {
     // uninstall shows only the block it would remove: the rest of a crontab may hold other jobs' secrets.
-    const shown = action === 'install' ? next : blocks.join('\n');
+    // install shows only its own block (as before), never the user's other lines.
+    const shown = action === 'install' ? mergeCrontab('', block) : blocks.join('\n');
     return { platform, action, dryRun, crontab: shown, jobs: JOBS.map((j) => (action === 'install' ? { job: j.name, when: j.label } : { job: j.name, wouldRemove: present })) };
   }
   ensureDir(path.join(home, '.local/state/brain-attic'));
