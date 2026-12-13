@@ -60,7 +60,7 @@ export async function apply(ctx, { now = new Date(), onlyAuto = false } = {}) {
   const archiveRow = (p) => {
     if (!archivePlan) {
       recoverAside(vault, now);
-      const ps = listProposals(vault, { status: 'approved' }).filter((q) => q.payload?.op === 'archive_note' && isApplicable(q));
+      const ps = listProposals(vault, { status: 'approved' }).filter((q) => q.payload?.op === 'archive_note' && isApplicable(q) && !q.executed);
       const files = ps.map((q) => q.payload.file).filter((f) => typeof f === 'string');
       archivePlan = new Map(planArchive(vault, ps, { index: linkIndex(vault, files) }).map((r) => [r.id, r]));
     }

@@ -153,7 +153,9 @@ async function main(argv) {
       const { markApplied } = await import('../src/approved.mjs');
       const id = args._[0];
       if (!id || !args.how) { console.error(HELP['mark-applied']); return 2; }
-      try { const p = markApplied(requireVault(ctx), id, { how: args.how, where: args.where }); console.log(`${p.id}: ${p.executed.how}${p.executed.where ? ` — ${p.executed.where}` : ''} (${p.status})`); return 0; }
+      const { withRunLock } = await import('../src/runlock.mjs');
+      // Under the run lock: an apply/todo delivery running now must not save an older copy over this mark.
+      try { const p = await withRunLock(requireVault(ctx), async () => markApplied(requireVault(ctx), id, { how: args.how, where: args.where })); console.log(`${p.id}: ${p.executed.how}${p.executed.where ? ` — ${p.executed.where}` : ''} (${p.status})`); return 0; }
       catch (e) { console.error(e.message); return 1; }
     }
     case 'reclassify': {

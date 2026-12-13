@@ -88,3 +88,67 @@ test('pushTeachQueue sends `approved` beside items (an empty list is []), only w
   assert.deepEqual(log[1].approved.map((x) => x.proposalId), [p.id]);
   await s.close();
 });
+
+// ---------------------------------------------------------------- review round 1 (PR #20)
+
+test('vault paths never leave in titles: the proposal file path and any …/x.md token become the note name', async () => {
+  const ctx = testCtx();
+  ensureSkeleton(ctx.vault);
+  promptCard(ctx, '자동 적용 후보 — 반영할까요? 10_Knowledge/My Folder/Secret plan.md', { op: 'note_auto', file: '10_Knowledge/My Folder/Secret plan.md' });
+  promptCard(ctx, '반영할까요? Private/secret.md 참고', { op: 'note_auto', title: 'see Private/secret.md now', q: 2 });
+  await apply(ctx, { now: T0 });
+  const text = JSON.stringify(approvedSnapshot(listUnexecuted(ctx.vault)));
+  for (const leak of ['10_Knowledge', 'My Folder', 'Private/', '.md']) assert.ok(!text.includes(leak), leak);
+  assert.ok(text.includes('Secret plan')); assert.ok(text.includes('secret'));
+});
+
+test('mark-applied: the file must be that proposal (id inside and prompt name match)', async () => {
+  const ctx = testCtx();
+  ensureSkeleton(ctx.vault);
+  const a = promptCard(ctx, 'A', { op: 'adjust_criteria', n: 1 });
+  const b = promptCard(ctx, 'B', { op: 'adjust_criteria', n: 2 });
+  await apply(ctx, { now: T0 });
+  // a's file now holds b's content (copied by hand): refuse instead of writing b's record under a's name
+  fs.writeFileSync(atticPath(ctx.vault, 'proposals', `${a.id}.json`), fs.readFileSync(atticPath(ctx.vault, 'proposals', `${b.id}.json`)));
+  assert.throws(() => markApplied(ctx.vault, a.id, { how: 'skipped' }), /맞지 않/);
+  assert.deepEqual(listUnexecuted(ctx.vault).map((x) => x.id), [b.id]);
+});
+
+test('mark-applied refuses a try already handed to the todo app (or being handed), «--where --flag», and U+2028', async () => {
+  const ctx = testCtx();
+  ensureSkeleton(ctx.vault);
+  const p = promptCard(ctx, 'C', { op: 'adjust_criteria', n: 3 });
+  await apply(ctx, { now: T0 });
+  const f = atticPath(ctx.vault, 'proposals', `${p.id}.json`);
+  const j = JSON.parse(fs.readFileSync(f, 'utf8'));
+  fs.writeFileSync(f, JSON.stringify({ ...j, todo: { state: 'sending' } }));
+  assert.throws(() => markApplied(ctx.vault, p.id, { how: 'skipped' }), /할일/);
+  fs.writeFileSync(f, JSON.stringify(j));
+  assert.throws(() => markApplied(ctx.vault, p.id, { how: 'applied', where: '--json' }), /--where/);
+  assert.throws(() => markApplied(ctx.vault, p.id, { how: 'applied', where: 'a b' }), /--where/);
+});
+
+test('a broken proposal file or unreadable folder is an error, never an empty «approved» list', async () => {
+  const ctx = testCtx({ env: { T: 'tok' } });
+  ensureSkeleton(ctx.vault);
+  fs.writeFileSync(atticPath(ctx.vault, 'proposals', 'attic-999999999999.json'), '{"id":');
+  assert.throws(() => listUnexecuted(ctx.vault), /attic-999999999999/);
+});
+
+test('a skipped archive card is not moved by `attic archive --run` / apply', async () => {
+  const { runArchive } = await import('../src/archive.mjs');
+  const ctx = testCtx();
+  ensureSkeleton(ctx.vault);
+  fs.mkdirSync(`${ctx.vault}/Notes`, { recursive: true });
+  fs.writeFileSync(`${ctx.vault}/Notes/old.md`, '# old\n');
+  const p = createProposal(ctx.vault, { kind: 'drop', summary: ['보관'], payload: { op: 'archive_note', title: 'old', file: 'Notes/old.md', kind: 'vault' } }, T0).proposal;
+  decide(ctx.vault, p.id, 'approved', { now: T0 });
+  fs.mkdirSync(atticPath(ctx.vault, 'approved'), { recursive: true });
+  fs.writeFileSync(atticPath(ctx.vault, 'approved', `${p.id}.prompt.md`), 'old prompt');
+  const j = getProposal(ctx.vault, p.id);
+  fs.writeFileSync(atticPath(ctx.vault, 'proposals', `${p.id}.json`), JSON.stringify({ ...j, promptFile: `approved/${p.id}.prompt.md` }));
+  markApplied(ctx.vault, p.id, { how: 'skipped', now: T0 });
+  const r = await runArchive(ctx, { now: T0 });
+  assert.equal(r.moved.length, 0);
+  assert.ok(fs.existsSync(`${ctx.vault}/Notes/old.md`));
+});

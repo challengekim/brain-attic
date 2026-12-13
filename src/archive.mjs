@@ -681,7 +681,8 @@ export async function runArchive(ctx, { dryRun = false, limit = Infinity, now = 
   const vault = requireVault(ctx);
   ensureSkeleton(vault);
   if (!dryRun) { recoverAside(vault, now); finishRelinks(vault, now); }
-  const ps = (proposals || listProposals(vault, { status: 'approved' })).filter((p) => p.payload?.op === 'archive_note' && isApplicable(p))
+  // A card marked «skipped» (attic mark-applied) is the owner's «do not do it».
+  const ps = (proposals || listProposals(vault, { status: 'approved' })).filter((p) => p.payload?.op === 'archive_note' && isApplicable(p) && !p.executed)
     .sort((x, y) => String(x.createdAt).localeCompare(String(y.createdAt)) || String(x.payload.file).localeCompare(String(y.payload.file)));
   const plan = planArchive(vault, ps);
   const out = { plan, moved: [], already: [], skipped: [], errors: [] };
