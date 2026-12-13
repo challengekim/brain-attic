@@ -368,10 +368,10 @@ test('pushTeachQueue: PUT …/teach-queue/sync with {collectedAt, items} every t
   assert.deepEqual(await pushTeachQueue(ctx, t), [{ type: 'decision-api', ok: true, sent: 0, skipped: 'no-endpoint' }]);
   assert.deepEqual(warns, []);
   status = 200;
-  assert.deepEqual(await pushTeachQueue(ctx, t), [{ type: 'decision-api', ok: true, sent: 1, withheld: 0 }]);
+  assert.deepEqual(await pushTeachQueue(ctx, t), [{ type: 'decision-api', ok: true, sent: 1, withheld: 0, approved: 0 }]);
   const put = log.at(-1);
   assert.equal(put.method, 'PUT'); assert.equal(put.url, '/api/reading/teach-queue/sync'); assert.equal(put.auth, 'Bearer tok');
-  assert.deepEqual(Object.keys(put.body).sort(), ['collectedAt', 'items']);
+  assert.deepEqual(Object.keys(put.body).sort(), ['approved', 'collectedAt', 'items']);
   assert.equal(put.body.collectedAt, t.toISOString());
   assert.deepEqual(put.body.items.map((x) => x.title), ['A']);
   fs.writeFileSync(atticPath(ctx.vault, 'teach', 'queue.json'), '[]');

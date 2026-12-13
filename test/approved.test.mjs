@@ -1,0 +1,90 @@
+// 2026-12-13: approved-but-unexecuted prompts (_attic/approved/*.prompt.md) are listed (`attic approved`), can be marked
+// done (`attic mark-applied`), and are sent beside the teach queue so LCC 읽을거리 can show what is still open.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { testCtx, startServer } from './helpers.mjs';
+import { createProposal, decide, getProposal } from '../src/proposals.mjs';
+import { apply } from '../src/apply.mjs';
+import { listUnexecuted, markApplied, approvedSnapshot } from '../src/approved.mjs';
+import { pushTeachQueue } from '../src/notify/teach-queue.mjs';
+import { atticPath, ensureSkeleton } from '../src/vault.mjs';
+
+const T0 = new Date('2026-10-01T00:00:00Z');
+const promptCard = (ctx, summary, payload, now = T0) => {
+  const p = createProposal(ctx.vault, { kind: 'improve', summary: [summary], payload }, now).proposal;
+  decide(ctx.vault, p.id, 'approved', { now });
+  return p;
+};
+
+test('listUnexecuted: approved proposals with a prompt file, newest approval first; marked ones and delivered tries are not', async () => {
+  const ctx = testCtx();
+  ensureSkeleton(ctx.vault);
+  const a = promptCard(ctx, '분류 기준을 조정할까요?', { op: 'adjust_criteria', kind: 'try' }, T0);
+  const b = promptCard(ctx, '자동 적용 후보 — 반영할까요? 글 B', { op: 'note_auto', title: '글 B', file: 'Private/b.md', project: 'hivemind' }, new Date(T0.getTime() + 86400000));
+  await apply(ctx, { now: new Date(T0.getTime() + 2 * 86400000) });
+  assert.ok(fs.existsSync(atticPath(ctx.vault, 'approved', `${a.id}.prompt.md`)));
+  const list = listUnexecuted(ctx.vault);
+  assert.deepEqual(list.map((x) => x.id), [b.id, a.id]);
+  assert.equal(list[0].title, '글 B'); assert.equal(list[0].project, 'hivemind');
+  assert.equal(list[0].approvedAt, new Date(T0.getTime() + 86400000).toISOString());
+  assert.match(list[0].nextAction, /hivemind/);
+  assert.match(list[1].title, /분류 기준/); assert.equal(list[1].project, null);
+  for (const x of list) assert.ok(!JSON.stringify(x).includes('Private/'), 'no vault path');
+});
+
+test('markApplied: applied|covered close the proposal (applied), skipped keeps the decision; all leave the list and stop the prompt', async () => {
+  const ctx = testCtx();
+  ensureSkeleton(ctx.vault);
+  const ids = ['x', 'y', 'z'].map((t, i) => promptCard(ctx, `제안 ${t}`, { op: 'adjust_criteria', n: i }).id);
+  await apply(ctx, { now: T0 });
+  const now = new Date(T0.getTime() + 3 * 86400000);
+  markApplied(ctx.vault, ids[0], { how: 'applied', where: '~/.claude/skills/save/SKILL.md', now });
+  markApplied(ctx.vault, ids[1], { how: 'covered', where: 'agent-config PR #12', now });
+  markApplied(ctx.vault, ids[2], { how: 'skipped', now });
+  assert.deepEqual(listUnexecuted(ctx.vault), []);
+  assert.equal(getProposal(ctx.vault, ids[0]).status, 'applied');
+  assert.deepEqual(getProposal(ctx.vault, ids[1]).executed, { how: 'covered', where: 'agent-config PR #12', at: now.toISOString() });
+  assert.equal(getProposal(ctx.vault, ids[2]).status, 'approved');
+  const r = await apply(ctx, { now });
+  assert.deepEqual(r.prompts.map((x) => x.id), []);
+  assert.ok(r.skipped.some((x) => x.id === ids[2]));
+});
+
+test('markApplied refuses bad input and proposals that are not open prompts', async () => {
+  const ctx = testCtx();
+  ensureSkeleton(ctx.vault);
+  const p = promptCard(ctx, '제안', { op: 'adjust_criteria' });
+  assert.throws(() => markApplied(ctx.vault, p.id, { how: 'applied', where: 'x' }), /지시문/); // no prompt file yet
+  await apply(ctx, { now: T0 });
+  assert.throws(() => markApplied(ctx.vault, p.id, { how: 'done', where: 'x' }), /applied\|skipped\|covered/);
+  assert.throws(() => markApplied(ctx.vault, p.id, { how: 'applied' }), /--where/);
+  assert.throws(() => markApplied(ctx.vault, p.id, { how: 'covered', where: 'a\nb' }), /--where/);
+  assert.throws(() => markApplied(ctx.vault, p.id, { how: 'covered', where: 'x'.repeat(301) }), /--where/);
+  assert.throws(() => markApplied(ctx.vault, 'attic-000000000000', { how: 'skipped' }), /없/);
+  markApplied(ctx.vault, p.id, { how: 'skipped' });
+  assert.throws(() => markApplied(ctx.vault, p.id, { how: 'applied', where: 'x' }), /이미/);
+  const pending = createProposal(ctx.vault, { kind: 'improve', summary: ['대기'], payload: { op: 'adjust_criteria', q: 1 } }, T0).proposal;
+  assert.throws(() => markApplied(ctx.vault, pending.id, { how: 'skipped' }), /approved/);
+});
+
+test('approvedSnapshot: the LCC shape, bounded fields, no vault path', () => {
+  const s = approvedSnapshot([{ id: 'attic-111111111111', title: 'T'.repeat(400), project: 'p', approvedAt: '2026-10-01T00:00:00.000Z', nextAction: 'n\nm', op: 'note_auto' }]);
+  assert.deepEqual(Object.keys(s[0]).sort(), ['approvedAt', 'nextAction', 'project', 'proposalId', 'title']);
+  assert.equal(s[0].title.length, 300); assert.equal(s[0].nextAction, 'n m');
+});
+
+test('pushTeachQueue sends `approved` beside items (an empty list is []), only with teachQueue on', async () => {
+  const log = [];
+  const s = await startServer((req, res, body) => { log.push(JSON.parse(body || 'null')); res.end('{"ok":true,"data":{"changed":true,"count":0,"approved":1}}'); });
+  const ctx = testCtx({ env: { T: 'tok' }, config: { notifiers: [{ type: 'decision-api', baseUrl: s.url, tokenEnv: 'T', teachQueue: true }] } });
+  ctx.log = { info() {}, warn() {} };
+  ensureSkeleton(ctx.vault);
+  await pushTeachQueue(ctx, T0);
+  assert.deepEqual(log[0].approved, []);
+  const p = promptCard(ctx, '분류 기준을 조정할까요?', { op: 'adjust_criteria' });
+  await apply(ctx, { now: T0 });
+  await pushTeachQueue(ctx, T0);
+  assert.deepEqual(log[1].approved.map((x) => x.proposalId), [p.id]);
+  await s.close();
+});

@@ -9,6 +9,7 @@
 // is sent when it has an http(s) link, or when its vault note sits in one of `publicFolders` (then with url ''). The rest
 // stays on this machine. 404 = the app has no such endpoint yet: quiet. Other failures are a warning, never fatal.
 import { readTeachQueue } from '../vault.mjs';
+import { approvedSnapshot, listUnexecuted } from '../approved.mjs';
 import { http, needSecret } from './http.mjs';
 
 export const MAX_ITEMS = 500;
@@ -68,7 +69,9 @@ export async function pushTeachQueue(ctx, now = new Date()) {
       const { items, withheld } = queueSnapshot(readTeachQueue(ctx.vault), opts);
       const headers = { authorization: `Bearer ${needSecret(ctx, cfg, 'tokenEnv', 'decision-api')}` };
       let res;
-      try { res = await http(ctx, endpoint(cfg), { method: 'PUT', headers, json: { collectedAt: now.toISOString(), items } }); }
+      // approved: approved instructions not carried out yet (titles only), so the app can show what is still open.
+      const approved = approvedSnapshot(listUnexecuted(ctx.vault));
+      try { res = await http(ctx, endpoint(cfg), { method: 'PUT', headers, json: { collectedAt: now.toISOString(), items, approved } }); }
       catch (e) { if (e.message !== 'HTTP 404') throw e; out.push({ type: cfg.type, ok: true, sent: 0, skipped: 'no-endpoint' }); continue; }
       // 200 {ok, data:{changed, count, rejected, stale?}}: rejected = items the app dropped as unusable (the rest are
       // stored); stale = the app already holds a newer snapshot (a late retry) — neither is a failure.
@@ -78,7 +81,7 @@ export async function pushTeachQueue(ctx, now = new Date()) {
       const rejected = Number.isInteger(d.rejected) && d.rejected > 0 ? d.rejected : 0;
       if (rejected) ctx.log?.warn?.(`설명하기 대기열: 앱이 ${rejected}건을 받지 않았습니다 (${cfg.type})`);
       if (d.stale === true) ctx.log?.info?.(`설명하기 대기열: 앱에 더 새 목록이 있어 이번 전송은 반영되지 않았습니다 (stale, ${cfg.type})`);
-      out.push({ type: cfg.type, ok: true, sent: items.length, withheld, ...(rejected ? { rejected } : {}), ...(d.stale === true ? { stale: true } : {}) });
+      out.push({ type: cfg.type, ok: true, sent: items.length, withheld, approved: approved.length, ...(rejected ? { rejected } : {}), ...(d.stale === true ? { stale: true } : {}) });
     } catch (e) {
       out.push({ type: cfg.type, ok: false, error: e.message });
       ctx.log?.warn?.(`설명하기 대기열 보내기 실패 (${cfg.type}): ${e.message}`);
