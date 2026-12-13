@@ -14,7 +14,12 @@ brain-attic 이 만든 주간 승인 시트를 사람과 함께 검토합니다.
    - 이번 주 레이더(신규 모델·가격 변화·새 모달리티)
    - 분류 결과: c(깊게 읽을 것) 먼저, 그다음 b(자동 적용 후보), a, d(버릴 후보). 미분류가 있으면 "러너 실패로 분류하지 못한 항목" 이라고 그대로 말합니다. 지어내지 않습니다.
    - 개선 후보(audit, config `review.improve: true` 일 때만 카드)와, 새 모델이 나온 주라면 «시스템 전체 재검토» 제안(`system_review`)
-3. 제안마다 사용자에게 물어 `attic approve <id>` 또는 `attic reject <id>` 를 실행합니다. 사용자가 명시하지 않은 제안은 건드리지 않습니다. «보류» 는 아무것도 실행하지 않는 것입니다. 답이 없을 때의 결과는 종류에 따라 다릅니다 — **c 설명하기**(`queue_teach`)는 **답할 때까지 그대로 기다립니다**(자동 적용·만료 없음, `attic pending` 에 «답할 때까지» 로 보이고 LCC 결정필요에도 계속 남음). **b·d 분류 제안**(자동 적용 후보 `note_auto` · 보관 후보 `archive_note`)은 7일 뒤 추천된 분류 그대로 자동 적용되고(`auto-applied`, 다음 시트에 표시), **시스템을 바꾸는 제안**(출처 추가/삭제 · 기준 변경 · 시스템 재검토 · 개선 후보)은 7일 뒤 안전을 위해 만료됩니다. 사용자가 다른 분류를 말하면 `attic reclassify <id> <a|b|c|d>` 로 바꾸고(그 지시가 자동 적용보다 우선), 거절하면 거절이 이깁니다. 바로 적용하려면 `attic approve <id>` 후 `attic apply` 입니다.
+3. 제안마다 사용자에게 묻고, 받은 답을 **앱에 카드가 있으면 앱에서** 남깁니다. 사용자가 명시하지 않은 제안은 건드리지 않습니다.
+   - 앱(decision-api, 예: LCC 결정필요)에 올라간 제안은 `attic pending --json` 의 `external["decision-api"].changeId` 가 있습니다. CLI 로 답하면 앱 카드는 «대기» 로 남습니다(CLI 도 경고를 띄웁니다).
+   - 그런 제안은 앱 쪽 도구로 답합니다. 이 맥에 `~/.claude/scripts/lcc-need.py` 가 있으면 `lcc-need.py agent-list` 에서 그 changeId(`<id>`, `<id>-r<n>`, `<id>-g<n>`)를 찾고, `lcc-need.py agent-answer --change-id <changeId> --approve|--reject|--reclassify <a|b|c|d>` 로 답한 뒤 `attic sync` 를 실행합니다.
+   - 앱에 카드가 없는 제안만 `attic approve <id>` · `attic reject <id>` · `attic reclassify <id> <a|b|c|d>` 로 답합니다.
+   - 대기 중인 제안에 사용자 대신 답하지 않습니다.
+   - «보류» 는 아무것도 실행하지 않는 것입니다. 답이 없을 때의 결과는 종류에 따라 다릅니다 — **c 설명하기**(`queue_teach`)는 **답할 때까지 그대로 기다립니다**(자동 적용·만료 없음, `attic pending` 에 «답할 때까지» 로 보이고 LCC 결정필요에도 계속 남음). **b·d 분류 제안**(자동 적용 후보 `note_auto` · 보관 후보 `archive_note`)은 7일 뒤 추천된 분류 그대로 자동 적용되고(`auto-applied`, 다음 시트에 표시), **시스템을 바꾸는 제안**(출처 추가/삭제 · 기준 변경 · 시스템 재검토 · 개선 후보)은 7일 뒤 안전을 위해 만료됩니다. 사용자가 다른 분류를 말하면 `attic reclassify <id> <a|b|c|d>` 로 바꾸고(그 지시가 자동 적용보다 우선), 거절하면 거절이 이깁니다. 바로 적용하려면 `attic approve <id>` 후 `attic apply` 입니다.
 4. 승인된 것이 있으면 `attic apply` 를 제안합니다. 직접 적용되는 연산은 `add_source`, `remove_source`, `set_triage_budget`, `queue_teach` 뿐이고, 나머지(b 의 `note_auto` 포함)는 `_attic/approved/<id>.prompt.md` 만 만들어집니다. 그 프롬프트는 읽어 보고 사용자 확인 후에만 실행합니다.
 
 ## 지킬 것

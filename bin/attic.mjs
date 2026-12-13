@@ -3,6 +3,19 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { makeCtx, requireVault } from '../src/config.mjs';
 import { parseArgs } from '../src/util.mjs';
+import { getProposal as getProposalSync } from '../src/proposals.mjs';
+
+/** The app card (decision-api) this proposal was published as, or null. Answering here does not close it there. */
+function appCard(vault, id) {
+  try {
+    const p = getProposalSync(vault, id);
+    const r = p?.external?.['decision-api'];
+    return r?.sentAt ? { id: p.id, changeId: typeof r.changeId === 'string' ? r.changeId : p.id } : null;
+  } catch { return null; }
+}
+function warnAppCard(c) {
+  console.error(`주의: ${c.id} 는 앱(decision-api, 예: LCC 결정필요)에도 카드 ${c.changeId} 로 올라가 있어, 앱에서는 답을 기다리는 카드로 남습니다. 앱에서 같은 답을 하세요(앱 쪽 도구로 답했다면 attic sync).`);
+}
 
 const HELP = {
   _: `attic — brain-attic CLI
@@ -134,7 +147,9 @@ async function main(argv) {
       const id = args._[0];
       if (!id) { console.error(HELP[cmd]); return 2; }
       const want = cmd === 'approve' ? 'approved' : 'rejected';
+      const onApp = appCard(requireVault(ctx), id);
       const r = decide(requireVault(ctx), id, want, { by: 'cli' });
+      if (onApp && r.ok !== false && r.reason !== 'not-pending' && r.reason !== 'expired') warnAppCard(onApp);
       if (r.reason === 'auto-applied') { console.log(`${r.proposal.id}: TTL 이 지났지만 분류 제안이라 추천대로 자동 적용(approved, auto-applied)했습니다 — attic apply 로 반영`); return 0; }
       if (r.reason === 'expired') { console.error(`${id}: 만료돼서 ${want} 하지 않았습니다 (TTL 7일) -> expired`); return 1; }
       if (r.reason === 'not-pending' && !r.ok) { console.error(`${id}: 이미 ${r.proposal.status} 상태라 바꾸지 않았습니다`); return 1; }
@@ -162,7 +177,8 @@ async function main(argv) {
       const { reclassify } = await import('../src/proposals.mjs');
       const [id, cls] = args._;
       if (!id || !cls) { console.error(HELP.reclassify); return 2; }
-      try { const p = reclassify(requireVault(ctx), id, String(cls).toLowerCase(), { by: 'cli' }); console.log(`${p.id}: 분류 ${p.userClass}${p.status === 'pending' ? ' (대기 중, 승인하거나 7일 뒤 자동 적용)' : ` (${p.status})`}`); return 0; }
+      const onApp = appCard(requireVault(ctx), id); // read first: reclassify starts a new generation and drops the record
+      try { const p = reclassify(requireVault(ctx), id, String(cls).toLowerCase(), { by: 'cli' }); console.log(`${p.id}: 분류 ${p.userClass}${p.status === 'pending' ? ' (대기 중, 승인하거나 7일 뒤 자동 적용)' : ` (${p.status})`}`); if (onApp) warnAppCard(onApp); return 0; }
       catch (e) { console.error(e.message); return 1; }
     }
     case 'withdraw': {

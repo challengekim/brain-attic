@@ -1,5 +1,9 @@
 # 릴리즈노트 — brain-attic
 
+## 2026-12-13 — 앱에 올라간 카드는 앱에서 답하도록 안내
+- `attic approve` · `reject` · `reclassify` 로 답한 제안이 앱(LCC 결정필요)에도 올라가 있으면, 이제 경고를 띄웁니다. CLI 로 답해도 앱 카드는 «대기» 로 남기 때문입니다. 경고에는 앱 카드 id 가 나옵니다.
+- attic-review 스킬은 앱에 카드가 있는 제안을 앱 쪽 도구(`lcc-need.py agent-answer`)로 답한 뒤 `attic sync` 를 돌립니다. 앱에 없는 제안만 CLI 로 답합니다.
+
 ## 2026-12-13 — 승인했지만 실행 안 한 지시문 목록과 «끝냄» 표시
 - `attic approved` 가 승인됐지만 아직 실행하지 않은 지시문(`_attic/approved/*.prompt.md`)을 최근 승인 순으로 보여 줍니다. 제목·프로젝트·승인 시각·다음 할 일이 나오고, `--json` 으로 받을 수 있습니다. 지금 9건입니다.
 - 끝낸 것은 `attic mark-applied <id> --how applied|skipped|covered --where <어디에>` 로 표시합니다. 이 표시는 볼트의 제안 파일에 남습니다.
