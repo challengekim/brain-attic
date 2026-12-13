@@ -32,11 +32,12 @@ test('createProposal: same content -> same file, original createdAt kept; TTL is
   const r1 = createProposal(ctx.vault, base, t0);
   assert.equal(r1.created, true);
   assert.equal(r1.proposal.status, 'pending');
-  assert.equal(r1.proposal.expiresAt, new Date(t0.getTime() + TTL_DAYS * 86400000).toISOString());
+  assert.equal(r1.proposal.expiresAt, null); // c (queue_teach) waits for an answer: no TTL
+  assert.equal(createProposal(ctx.vault, sys, t0).proposal.expiresAt, new Date(t0.getTime() + TTL_DAYS * 86400000).toISOString());
   const r2 = createProposal(ctx.vault, base, new Date('2026-10-03T00:00:00Z'));
   assert.equal(r2.created, false);
   assert.equal(r2.proposal.createdAt, r1.proposal.createdAt);
-  assert.equal(listProposals(ctx.vault).length, 1);
+  assert.equal(listProposals(ctx.vault).length, 2);
   const r3 = createProposal(ctx.vault, { ...base, payload: { op: 'queue_teach', title: 'Z' } }, t0);
   assert.notEqual(r3.proposal.id, r1.proposal.id);
 });
@@ -94,7 +95,7 @@ test('[6] decide uses createdAt + TTL even when expiresAt on disk was tampered w
 test('[6] decide records by/now; isApplicable needs approved AND decidedAt <= createdAt+TTL', () => {
   const ctx = testCtx();
   const t0 = new Date('2026-10-01T00:00:00Z');
-  const { proposal } = createProposal(ctx.vault, base, t0);
+  const { proposal } = createProposal(ctx.vault, sys, t0);
   const r = decide(ctx.vault, proposal.id, 'approved', { by: 'tester', now: new Date('2026-10-02T00:00:00Z') });
   assert.equal(r.proposal.decidedBy, 'tester');
   assert.equal(isApplicable(r.proposal), true);

@@ -12,7 +12,7 @@ import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { runJSON, wrapUntrusted, UNTRUSTED_NOTICE, llmOpts } from './llm.mjs';
 import { requireVault } from './config.mjs';
-import { atticPath, parseFrontmatter, stringifyFrontmatter, writeAttic, writeAtticJson } from './vault.mjs';
+import { atticPath, parseFrontmatter, readTeachQueue, stringifyFrontmatter, writeAttic, writeAtticJson } from './vault.mjs';
 import { dateStr, parseArgs, readJson, truncate, fetchText } from './util.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -243,6 +243,23 @@ function notePaths(vault, slug) {
   return { md: path.join(dir, `${slug}.md`), pack: path.join(dir, `${slug}.pack.json`), mdRel: `teach/${slug}.md`, packRel: `teach/${slug}.pack.json` };
 }
 
+/** Push markdown headings down so they nest under `## 설명` (top >= ##) or a session (top >= #####); code fences are left alone. */
+export function nestHeadings(text, top) {
+  let fence = null; // the opening run, e.g. '~~~~'
+  return String(text).trim().split('\n').map((line) => {
+    if (fence) {
+      // A fence closes only with the same character, at least as long, and nothing after it.
+      const c = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(line);
+      if (c && c[1][0] === fence[0] && c[1].length >= fence.length) fence = null;
+      return line;
+    }
+    const f = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+    if (f) { fence = f[1]; return line; }
+    const h = /^(#{1,6}) /.exec(line);
+    return h ? '#'.repeat(Math.min(6, h[1].length + top - 1)) + line.slice(h[1].length) : line;
+  }).join('\n');
+}
+
 export function renderNote(meta, pack, sessions) {
   const quiz = pack.quiz.map((q, i) =>
     `${i + 1}. ${q.question}\n${q.choices.map((c, j) => `   ${'abcd'[j]}) ${c}`).join('\n')}\n   <details><summary>정답</summary>${'abcd'[q.answer]}) ${q.why || ''}</details>`).join('\n');
@@ -252,7 +269,7 @@ export function renderNote(meta, pack, sessions) {
     '',
     '## 설명',
     // The model may use its own ## headings; nest them under 설명 so the note outline stays clean.
-    pack.explanation.trim().replace(/^(#{1,5}) /gm, '#$1 '),
+    nestHeadings(pack.explanation, 3),
     pack.diagram_mermaid ? `\n## 구조\n\n\`\`\`mermaid\n${pack.diagram_mermaid.trim()}\n\`\`\`` : '',
     terms ? `\n## 용어\n\n${terms}` : '',
     '',
@@ -262,13 +279,21 @@ export function renderNote(meta, pack, sessions) {
     '## 내가 설명하기',
     ...pack.teach_back.map((t) => `- ${t.prompt}`),
     '',
-    ...sessions.map(renderSession),
+    ...sessions.map((s) => renderSession(s, pack)),
   ].filter((x) => x !== '').join('\n');
   return stringifyFrontmatter(meta, `\n${body}\n`);
 }
 
-function renderSession(s) {
+function renderSession(s, pack) {
   const parts = [`### ${s.date} · ${s.score}점 (퀴즈 ${s.quizCorrect}/${s.quizTotal})`];
+  // The full explanation given in that session (the conversation skill's own words, re-explanations included).
+  // Text equal to the current pack's (already under ## 설명 / ## 구조) is not shown twice.
+  const explanation = typeof s.explanation === 'string' && s.explanation.trim() !== String(pack.explanation || '').trim() ? s.explanation : '';
+  const diagram = typeof s.diagram_mermaid === 'string' && s.diagram_mermaid.trim() !== String(pack.diagram_mermaid || '').trim() ? s.diagram_mermaid : '';
+  if (explanation || diagram) parts.push('', '#### 이 세션에서 풀어 쓴 설명', '');
+  if (explanation) parts.push(nestHeadings(explanation, 5), '');
+  if (diagram) parts.push('```mermaid', diagram.trim(), '```', '');
+  if (explanation || diagram) parts.push('#### 내가 설명한 것', '');
   for (const a of s.answers) {
     parts.push(`**Q. ${a.prompt}**`, '', a.answer.split('\n').map((l) => `> ${l}`).join('\n'), '');
     parts.push(`- 채점: 정확 ${a.grade.scores.accuracy} · 완결 ${a.grade.scores.completeness} · 내 말 ${a.grade.scores.own_words} · 예시 ${a.grade.scores.example} (${a.percent}점)`);
@@ -351,8 +376,7 @@ function saveNote(vault, slug, pack, sessions, source, sourceKind) {
 // ---------------------------------------------------------------- commands
 
 export function readQueue(vault) {
-  const q = readJson(atticPath(vault, 'teach', 'queue.json'), []);
-  return Array.isArray(q) ? q : [];
+  return readTeachQueue(vault);
 }
 
 function dropFromQueue(vault, item) {
@@ -375,7 +399,8 @@ const SESSION_SOURCE_KINDS = ['topic', 'url', 'file', 'vault', 'conversation'];
 /**
  * `attic teach --save-session <json>`: the attic-teach skill ran the loop in conversation; this stores its result
  * in the same files (pack.json + md) the CLI writes, so --review / --due work on it.
- * JSON: { pack, source?, sourceKind?, session?: { quizCorrect, answers: [{prompt, answer, grade}] } }.
+ * JSON: { pack, source?, sourceKind?, session?: { quizCorrect, answers: [{prompt, answer, grade}], explanation?, diagram_mermaid?, mode? } }.
+ * session.explanation = the full plain-language explanation given in the conversation (re-explanations included).
  * Scores are recomputed here from the grades; the skill's own arithmetic is not trusted.
  */
 export function saveSession(ctx, vault, file) {
@@ -402,7 +427,16 @@ export function saveSession(ctx, vault, file) {
     const total = pack.quiz.length;
     const correct = Number(s.quizCorrect);
     if (!Number.isInteger(correct) || correct < 0 || correct > total) throw new Error(`session.quizCorrect 는 0~${total} 정수`);
-    session = { date: dateStr(), score: combinedScore(correct, total, answers.map((a) => a.percent)), quizCorrect: correct, quizTotal: total, answers, ...(s.mode === 'quiz-first' ? { mode: 'quiz-first' } : {}) };
+    // The explanation as given in the session: always kept in the session record (a later pack with the same title may
+    // replace ## 설명). The page skips it while it equals the current pack's text (see renderSession).
+    const text = (k) => {
+      if (s[k] === undefined || s[k] === null) return '';
+      if (typeof s[k] !== 'string') throw new Error(`session.${k} 는 문자열이어야 합니다`);
+      return s[k].trim();
+    };
+    const explanation = text('explanation'), diagram = text('diagram_mermaid');
+    session = { date: dateStr(), score: combinedScore(correct, total, answers.map((a) => a.percent)), quizCorrect: correct, quizTotal: total, answers, ...(s.mode === 'quiz-first' ? { mode: 'quiz-first' } : {}),
+      ...(explanation ? { explanation } : {}), ...(diagram ? { diagram_mermaid: diagram } : {}) };
   }
   const slug = slugify(pack.title);
   const prior = sessionsFromPackFile(notePaths(vault, slug).pack);

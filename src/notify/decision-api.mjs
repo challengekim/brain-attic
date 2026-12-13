@@ -1,13 +1,16 @@
 // Two-way adapter for an app exposing /api/agent-decisions/sync (e.g. the author's LCC app).
-//   POST  {changeId, kind, summary:[<=300 chars x 1..20], payload, reclassify?}    (Bearer token)
+//   POST  {changeId, kind, summary:[<=300 chars x 1..20], payload, reclassify?, holdUntilAnswered?}    (Bearer token)
 //         reclassify = {options:[{value,label}], current} only on classification proposals (c/b/d ops):
 //         the app shows a "change class" picker and never interprets payload itself.
+//         holdUntilAnswered: true = this card has no TTL (c 설명하기): keep showing it and accept a late answer. An app
+//         that does not know the field answers 400; we then send the card without it and, because such an app hides a
+//         card 7 days after it got it, send it again under a new id (`<id>-r<n>`) every 6 days until it is answered.
 //   GET   ?kind=<kind>  -> answers [{changeId, kind, payload, approved, reclassifyTo?, answeredAt, createdAt}]
 //         reclassifyTo (a|b|c|d) = the user picked that class on the card: handled exactly like `attic reclassify`.
 //         (accepts {data:{answers}}, {ok:true,data:{answers}} or {answers})
 //   PATCH {changeIds:[...], kind}  -> ack. ONLY ids that exist in OUR local store AND were published by THIS adapter
 //   (external['decision-api'].sentAt) are accepted/acked; every other id is ignored and left alone.
-import { decide, getProposal, isAutoApplicable, reclassify, saveProposal, summaryLines } from '../proposals.mjs';
+import { decide, getProposal, holdsForAnswer, isAutoApplicable, reclassify, saveProposal, summaryLines } from '../proposals.mjs';
 import { freshPending, recordSent } from './record.mjs';
 import { http, needSecret } from './http.mjs';
 
@@ -21,20 +24,67 @@ export function unwrapAnswers(body) {
   return Array.isArray(d?.answers) ? d.answers : [];
 }
 
-/** Already published through this adapter (the app has this card). */
-export const isPublished = (p) => Boolean(p.external?.['decision-api']?.sentAt);
+// The app hides a card DECISION_TTL_DAYS (7) after it got it; a card that waits for an answer is sent again before that.
+export const REISSUE_AFTER_MS = 6 * 86400000;
 
-export async function publish(ctx, cfg, proposals) {
+/**
+ * Already published through this adapter and still visible in the app. A card that waits for an answer but was sent
+ * without the app's «wait» mark (an older app, or sent before the mark existed) counts as unpublished once it is 6 days
+ * old, so the hourly resend shows it again under a new id.
+ */
+export const isPublished = (p, now = new Date()) => {
+  const r = p.external?.['decision-api'];
+  if (!r?.sentAt) return false;
+  const sentMs = Date.parse(r.sentAt);
+  // An unreadable sentAt counts as old (sent again), never as «still visible» forever.
+  if (holdsForAnswer(p) && r.hold !== true && (!Number.isFinite(sentMs) || now.getTime() - sentMs >= REISSUE_AFTER_MS)) return false;
+  return true;
+};
+
+export async function publish(ctx, cfg, proposals, { now = new Date() } = {}) {
   const headers = auth(ctx, cfg);
   let sent = 0;
   for (const given of proposals) {
     // The caller's copy may be stale (answered, withdrawn or reclassified since it was read): send what is on disk now.
     const p = freshPending(ctx.vault, given);
-    if (!p || isPublished(p)) continue; // already sent: same id is idempotent anyway
-    const changeId = changeIdOf(p);
+    if (!p || isPublished(p, now)) continue; // already sent: same id is idempotent anyway
+    // A re-issue (see isPublished): a new id, and the earlier ids stay recognised so an answer given there still counts.
+    const last = p.external?.['decision-api'] || null;
+    const prev = last?.sentAt ? last : null;
+    // A copy whose POST failed is retried under the same id: the app may have stored it, and an answer on it counts.
+    const retry = last?.attempt?.changeId ? last.attempt : null;
+    const reissue = retry ? (retry.reissue || 0) : prev ? (prev.reissue || 0) + 1 : 0;
+    const changeId = retry ? retry.changeId : reissue ? `${changeIdOf(p)}-r${reissue}` : changeIdOf(p);
+    // The first time this generation reached for the app (see pull).
+    const since = last?.since || last?.attemptAt || prev?.sentAt || now.toISOString();
+    const copyAt = retry?.at || now.toISOString();
+    // Cards that wait for an answer record the copy before sending, so a POST that failed after the app stored it is
+    // still recognised. Other cards keep no record until a send succeeds.
+    if (holdsForAnswer(p) && !retry) {
+      const rec = { ...(last || { attemptAt: since }), attempt: { changeId, reissue, at: copyAt } };
+      given.external = { ...given.external, 'decision-api': rec };
+      recordSent(ctx.vault, p, 'decision-api', rec);
+    }
     const offer = reclassifyOffer(p);
-    await http(ctx, endpoint(cfg), { method: 'POST', headers, json: { changeId, kind: kindOf(cfg), summary: summaryLines(p), payload: { ...p.payload, proposalKind: p.kind }, ...(offer ? { reclassify: offer } : {}) } });
-    const record = { sentAt: new Date().toISOString(), changeId };
+    const body = { changeId, kind: kindOf(cfg), summary: summaryLines(p), payload: { ...p.payload, proposalKind: p.kind }, ...(offer ? { reclassify: offer } : {}) };
+    let hold = holdsForAnswer(p);
+    // An app that answers 200 {ok:false} did not store the card.
+    // A non-JSON 200 (e.g. a login page in front of the app) did not store it either.
+    const post = async (json) => {
+      const r = await http(ctx, endpoint(cfg), { method: 'POST', headers, json });
+      if (r?.data?.ok === false) throw new Error('decision-api: 앱이 카드를 받지 않았습니다 (ok:false)');
+      if (r?.text?.trim() && r.data === null) throw new Error('decision-api: 앱 응답이 JSON 이 아닙니다');
+    };
+    try { await post(hold ? { ...body, holdUntilAnswered: true } : body); }
+    catch (e) {
+      // An app without the field rejects the whole body (strict schema): send the card without it.
+      if (!hold || e.message !== 'HTTP 400') throw e;
+      hold = false;
+      await post(body);
+    }
+    // Every earlier copy stays recognised (a card waits with no end; about 60 entries a year).
+    const record = { sentAt: now.toISOString(), changeId, since, ...(copyAt !== now.toISOString() ? { copyAt } : {}), ...(holdsForAnswer(p) ? { hold } : {}),
+      ...(prev ? { reissue, previous: [...(prev.previous || []), { changeId: prev.changeId, sentAt: prev.copyAt || prev.sentAt }] } : {}) };
     given.external = { ...given.external, 'decision-api': record };
     recordSent(ctx.vault, p, 'decision-api', record);
     sent++;
@@ -59,7 +109,7 @@ export function reclassifyOffer(p) {
 
 /** Remote id: the proposal id, plus the generation for revived proposals, so an old answer cannot match. */
 export function changeIdOf(p) { return (p.generation || 1) > 1 ? `${p.id}-g${p.generation}` : p.id; }
-const baseIdOf = (changeId) => changeId.replace(/-g\d+$/, '');
+const baseIdOf = (changeId) => changeId.replace(/(-g\d+)?(-r\d+)?$/, '');
 
 export async function pull(ctx, cfg) {
   const kind = kindOf(cfg);
@@ -76,9 +126,16 @@ export async function pull(ctx, cfg) {
     if (!p || !sent?.sentAt) { ignored.push(a.changeId); continue; }
     // Ours but for another generation, or answered before this generation was sent: stale.
     // Ack it so the app stops re-sending, but never apply it.
-    const current = (sent.changeId || p.id) === a.changeId;
+    // An earlier copy of a re-issued card (same content, same generation) is still this card.
+    // A copy the app got: the current one, an earlier one, or one whose POST failed (the app may still have stored it).
+    const copyAt = (sent.changeId || p.id) === a.changeId ? (sent.copyAt || sent.sentAt)
+      : (sent.previous || []).find((x) => x?.changeId === a.changeId)?.sentAt
+      ?? (sent.attempt?.changeId === a.changeId ? sent.attempt.at : undefined);
+    const copy = copyAt !== undefined;
     const answeredAt = a.answeredAt ? Date.parse(a.answeredAt) : NaN;
-    if (!current || (Number.isFinite(answeredAt) && answeredAt < Date.parse(sent.sentAt))) {
+    // Lower bound: when that copy first reached for the app; for the first copy, the first attempt of this generation.
+    const fromMs = Date.parse(a.changeId === changeIdOf(p) ? (sent.since || copyAt) : copyAt);
+    if (!copy || (Number.isFinite(answeredAt) && Number.isFinite(fromMs) && answeredAt < fromMs)) {
       ignored.push(a.changeId); ackIds.push(a.changeId); continue;
     }
     // The decision was made at answeredAt, so the deadline is judged at that moment, not at pull time: an answer given in
