@@ -35,7 +35,9 @@ export const REISSUE_AFTER_MS = 6 * 86400000;
 export const isPublished = (p, now = new Date()) => {
   const r = p.external?.['decision-api'];
   if (!r?.sentAt) return false;
-  if (holdsForAnswer(p) && r.hold !== true && now.getTime() - Date.parse(r.sentAt) >= REISSUE_AFTER_MS) return false;
+  const at = Date.parse(r.sentAt);
+  // An unreadable sentAt counts as old: better one card too many than a card nobody sees.
+  if (holdsForAnswer(p) && r.hold !== true && !(now.getTime() - at < REISSUE_AFTER_MS)) return false;
   return true;
 };
 
@@ -47,8 +49,14 @@ export async function publish(ctx, cfg, proposals, { now = new Date() } = {}) {
     const p = freshPending(ctx.vault, given);
     if (!p || isPublished(p, now)) continue; // already sent: same id is idempotent anyway
     // A re-issue (see isPublished): a new id, and the earlier ids stay recognised so an answer given there still counts.
-    const prev = p.external?.['decision-api']?.sentAt ? p.external['decision-api'] : null;
+    const rec = p.external?.['decision-api'] || null;
+    const prev = rec?.sentAt ? rec : null;
     const reissue = prev ? (prev.reissue || 0) + 1 : 0;
+    // since = when this content was first offered to the app. Answers older than that are stale (see pull). Persisted
+    // before the first POST: if the app stores the card but the response is lost, an answer given before our retry
+    // still counts.
+    const since = prev ? sinceOf(prev) : (rec?.attemptAt || now.toISOString());
+    if (!prev && !rec?.attemptAt) recordSent(ctx.vault, p, 'decision-api', { attemptAt: since });
     const changeId = reissue ? `${changeIdOf(p)}-r${reissue}` : changeIdOf(p);
     const offer = reclassifyOffer(p);
     const body = { changeId, kind: kindOf(cfg), summary: summaryLines(p), payload: { ...p.payload, proposalKind: p.kind }, ...(offer ? { reclassify: offer } : {}) };
@@ -60,8 +68,9 @@ export async function publish(ctx, cfg, proposals, { now = new Date() } = {}) {
       hold = false;
       await http(ctx, endpoint(cfg), { method: 'POST', headers, json: body });
     }
-    const record = { sentAt: now.toISOString(), changeId, ...(holdsForAnswer(p) ? { hold } : {}),
-      ...(prev ? { reissue, previous: [...(prev.previous || []), { changeId: prev.changeId, sentAt: prev.sentAt }].slice(-10) } : {}) };
+    // Every earlier copy is kept (one per 6 days): an answer on any of them still counts.
+    const record = { sentAt: now.toISOString(), changeId, since, ...(holdsForAnswer(p) ? { hold } : {}),
+      ...(prev ? { reissue, previous: [...(prev.previous || []), { changeId: prev.changeId, sentAt: prev.sentAt }] } : {}) };
     given.external = { ...given.external, 'decision-api': record };
     recordSent(ctx.vault, p, 'decision-api', record);
     sent++;
@@ -87,6 +96,17 @@ export function reclassifyOffer(p) {
 /** Remote id: the proposal id, plus the generation for revived proposals, so an old answer cannot match. */
 export function changeIdOf(p) { return (p.generation || 1) > 1 ? `${p.id}-g${p.generation}` : p.id; }
 const baseIdOf = (changeId) => changeId.replace(/(-g\d+)?(-r\d+)?$/, '');
+/** First time this content was offered (records written before `since` existed: the oldest copy we know). */
+const sinceOf = (r) => r.since || r.previous?.[0]?.sentAt || r.sentAt;
+/** Is changeId the card in `sent` or one of its earlier copies (`<id>[-gN]-r<n>`, n up to the current re-issue)? */
+function isCopyOf(sent, changeId, p) {
+  const cur = sent.changeId || p.id;
+  if (changeId === cur) return true;
+  const base = cur.replace(/-r\d+$/, '');
+  if (changeId === base) return true;
+  const m = changeId.startsWith(`${base}-r`) ? /^\d+$/.exec(changeId.slice(base.length + 2)) : null;
+  return Boolean(m) && Number(m[0]) >= 1 && Number(m[0]) <= (sent.reissue || 0);
+}
 
 export async function pull(ctx, cfg) {
   const kind = kindOf(cfg);
@@ -104,9 +124,8 @@ export async function pull(ctx, cfg) {
     // Ours but for another generation, or answered before this generation was sent: stale.
     // Ack it so the app stops re-sending, but never apply it.
     // An earlier copy of a re-issued card (same content, same generation) is still this card.
-    const copy = (sent.changeId || p.id) === a.changeId ? sent : (sent.previous || []).find((x) => x?.changeId === a.changeId);
     const answeredAt = a.answeredAt ? Date.parse(a.answeredAt) : NaN;
-    if (!copy || (Number.isFinite(answeredAt) && answeredAt < Date.parse(copy.sentAt))) {
+    if (!isCopyOf(sent, a.changeId, p) || (Number.isFinite(answeredAt) && answeredAt < Date.parse(sinceOf(sent)))) {
       ignored.push(a.changeId); ackIds.push(a.changeId); continue;
     }
     // The decision was made at answeredAt, so the deadline is judged at that moment, not at pull time: an answer given in

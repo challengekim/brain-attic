@@ -251,3 +251,16 @@ export function projectsFileOf(ctx) {
   if (c) return path.resolve(c.startsWith('~') ? path.join(ctx.home, c.slice(1)) : c);
   return ctx.vault ? atticPath(ctx.vault, 'projects.md') : null;
 }
+
+/**
+ * The teach queue as a list. A missing file is an empty queue; a file that is not a JSON list (broken, or another shape)
+ * is an error: writing to it would drop what is in it.
+ */
+export function readTeachQueue(vault) {
+  const f = atticPath(vault, 'teach', 'queue.json');
+  if (!fs.existsSync(f)) return [];
+  let q;
+  try { q = JSON.parse(fs.readFileSync(f, 'utf8')); } catch (e) { throw new Error(`_attic/teach/queue.json 을 읽을 수 없습니다(${e.message}) — 고친 뒤 다시 실행하세요`); }
+  if (!Array.isArray(q)) throw new Error('_attic/teach/queue.json 이 목록([...]) 형식이 아닙니다 — 고친 뒤 다시 실행하세요');
+  return q;
+}

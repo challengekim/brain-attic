@@ -240,10 +240,10 @@ test('c (설명하기) is never queued by silence: still pending weeks later, a 
   const a = await apply(ctx, { now: DAY30 });
   assert.deepEqual(a.applied.map((x) => [x.id, x.auto]), [[c.id, undefined]]);
   assert.equal(JSON.parse(fs.readFileSync(atticPath(ctx.vault, 'teach', 'queue.json'), 'utf8'))[0].proposalId, c.id);
-  // the owner may still change its class late; b then keeps the TTL counted from creation
+  // the owner may still change its class late; b then counts its TTL from that change
   const c2 = createProposal(ctx.vault, teachP('late'), T0).proposal;
   const rc = reclassify(ctx.vault, c2.id, 'b', { now: DAY30 });
-  assert.equal(rc.expiresAt, new Date(T0.getTime() + 7 * 86400000).toISOString());
+  assert.equal(rc.expiresAt, new Date(DAY30.getTime() + 7 * 86400000).toISOString());
   const back = reclassify(ctx.vault, createProposal(ctx.vault, { kind: 'auto', summary: ['bb'], payload: { op: 'note_auto', title: 'B2', kind: 'topic' } }, DAY30).proposal.id, 'c', { now: DAY30 });
   assert.equal(back.expiresAt, null);
 });
